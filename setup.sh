@@ -14,7 +14,7 @@ source .venv/Scripts/activate 2>/dev/null || source .venv/bin/activate
 pip install -r requirements.txt
 
 echo "[+] Starting Docker containers..."
-docker-compose up -d
+docker compose up -d
 
 echo "[+] Waiting for Juice Shop to start..."
 for i in $(seq 1 30); do
