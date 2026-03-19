@@ -229,7 +229,7 @@
         .report-row {
             display: grid;
             gap: 0.5rem;
-            grid-template-columns: 100px 1fr 90px 80px 70px 70px 90px 80px;
+            grid-template-columns: 100px 1fr 120px 90px 80px 70px 70px 90px 80px;
             align-items: center;
             padding: 8px 16px;
             border-bottom: 1px solid rgba(26, 26, 46, 0.5);
@@ -256,8 +256,8 @@
         .status-stopped { color: var(--neon-orange); border: 1px solid var(--neon-orange); background: rgba(255,136,0,0.1); }
         .status-created { color: #5a5a6a; border: 1px solid #3a3a5a; background: rgba(90,90,120,0.1); }
         .type-badge { font-family: var(--font-mono); font-size: 0.75rem; padding: 1px 6px; border-radius: 2px; }
-        .type-cold { color: var(--neon-cyan); border: 1px solid rgba(0,255,245,0.3); }
-        .type-warm { color: var(--neon-orange); border: 1px solid rgba(255,136,0,0.3); }
+        .type-stateless { color: var(--neon-cyan); border: 1px solid rgba(0,255,245,0.3); }
+        .type-cumulative { color: var(--neon-orange); border: 1px solid rgba(255,136,0,0.3); }
         .report-action-btn {
             font-family: var(--font-pixel);
             font-size: 0.4rem;
@@ -539,10 +539,21 @@
                 style="font-size: 0.55rem;">
                 &#9881; BENCHMARK
             </button>
+            <button id="nav-evaluation" onclick="switchView('evaluation')"
+                class="nav-tab font-pixel px-4 py-2 rounded"
+                style="font-size: 0.55rem;">
+                &#9733; EVALUATION
+            </button>
         </nav>
-        <div class="flex items-center gap-2">
-            <span id="health-dot" class="w-3 h-3 rounded-full" style="background:#3a3a4a;"></span>
-            <span id="health-text" class="font-mono" style="color:#5a5a6a; font-size:0.95rem;">Checking...</span>
+        <div class="flex items-center gap-3">
+            <div class="flex items-center gap-1.5">
+                <span id="health-dot" class="w-3 h-3 rounded-full" style="background:#3a3a4a;"></span>
+                <span id="health-text" class="font-mono" style="color:#5a5a6a; font-size:0.95rem;">Checking...</span>
+            </div>
+            <div class="flex items-center gap-1.5" title="MCP Protocol Status">
+                <span id="mcp-dot" class="w-3 h-3 rounded-full" style="background:#3a3a4a;"></span>
+                <span id="mcp-text" class="font-mono" style="color:#5a5a6a; font-size:0.85rem;">MCP</span>
+            </div>
         </div>
     </header>
 
@@ -559,6 +570,14 @@
                     <label class="block font-pixel mb-2" style="font-size:0.55rem; color:#6a6a8a;">TARGET URL</label>
                     <input id="target-url" type="text" value="http://localhost:3000"
                         class="cyber-input w-full rounded">
+                    <div class="flex gap-2 mt-1">
+                        <button onclick="document.getElementById('target-url').value='http://localhost:3000'"
+                            class="font-pixel px-2 py-0.5 rounded border"
+                            style="font-size:0.4rem; color:var(--neon-cyan); border-color:#2a2a3e; background:transparent; cursor:pointer;">Juice Shop</button>
+                        <button onclick="document.getElementById('target-url').value='http://localhost:4280'"
+                            class="font-pixel px-2 py-0.5 rounded border"
+                            style="font-size:0.4rem; color:var(--neon-orange); border-color:#2a2a3e; background:transparent; cursor:pointer;">DVWA</button>
+                    </div>
                 </div>
                 <div>
                     <label class="block font-pixel mb-2" style="font-size:0.55rem; color:#6a6a8a;">SCOPE</label>
@@ -572,9 +591,14 @@
                 </div>
                 <div>
                     <label class="block font-pixel mb-2" style="font-size:0.55rem; color:#6a6a8a;">AI MODEL</label>
-                    <select id="model-select" class="cyber-input cyber-select rounded">
-                        <option value="qwen2.5-coder:7b-instruct-q4_K_M">Loading models...</option>
-                    </select>
+                    <div class="flex items-center gap-2">
+                        <select id="model-select" class="cyber-input cyber-select rounded">
+                            <option value="qwen2.5-coder:7b-instruct-q4_K_M">Loading models...</option>
+                        </select>
+                        <button onclick="loadExperimentModels()" class="font-pixel px-2 py-1 rounded border"
+                            style="font-size:0.4rem; color:var(--neon-purple); border-color:var(--neon-purple); background:transparent; cursor:pointer; white-space:nowrap;"
+                            title="Load thesis experiment model matrix (RQ2/RQ3)">THESIS</button>
+                    </div>
                 </div>
                 <div class="flex gap-2">
                     <button id="start-btn" onclick="startSession()" class="pixel-btn rounded">
@@ -591,9 +615,9 @@
                 <div>
                     <label class="block font-pixel mb-2" style="font-size:0.55rem; color:#6a6a8a;">SESSION TYPE</label>
                     <select id="session-type" onchange="onSessionTypeChange()" class="cyber-input cyber-select rounded">
-                        <option value="cold">Cold Start</option>
-                        <option value="warm">Warm Start</option>
-                        <option value="chain">Chain Mode</option>
+                        <option value="stateless">Stateless</option>
+                        <option value="cumulative">Cumulative</option>
+                        <option value="cascaded">Cascaded</option>
                     </select>
                 </div>
                 <div id="parent-session-wrapper" class="hidden">
@@ -615,10 +639,10 @@
                 <div>
                     <label class="block font-pixel mb-2" style="font-size:0.55rem; color:#6a6a8a;">MAX TURNS</label>
                     <div class="flex items-center gap-2">
-                        <input type="range" id="max-turns-slider" min="0" max="150" value="15" step="5"
+                        <input type="range" id="max-turns-slider" min="0" max="150" value="30" step="5"
                             class="accent-cyan-400" style="width:100px; height:6px;"
                             oninput="updateMaxTurnsLabel()">
-                        <span id="max-turns-label" class="font-mono" style="color:#00fff5; font-size:0.8rem; min-width:50px;">15</span>
+                        <span id="max-turns-label" class="font-mono" style="color:#00fff5; font-size:0.8rem; min-width:50px;">30</span>
                     </div>
                 </div>
                 <div class="flex items-center gap-2" style="padding-bottom:4px;">
@@ -929,6 +953,64 @@
             <div id="report-content" class="p-4 overflow-y-auto report-rendered" style="max-height: 700px;"></div>
         </section>
 
+        <!-- ===== Training Insights Panel (populated after session completes) ===== -->
+        <section id="training-insights-panel" class="hidden cyber-panel neon-border-purple rounded-lg">
+            <div class="px-4 py-2.5 flex items-center justify-between" style="border-bottom: 1px solid var(--panel-border);">
+                <div class="flex items-center gap-3">
+                    <h2 class="font-pixel" style="font-size: 0.65rem; color: var(--neon-purple);">TRAINING INSIGHTS</h2>
+                    <span id="insights-grade-badge" class="font-pixel px-2 py-0.5 rounded" style="font-size:0.55rem; background:rgba(139,92,246,0.2); color:var(--neon-purple);"></span>
+                </div>
+                <button onclick="document.getElementById('training-insights-panel').classList.add('hidden')"
+                    class="font-pixel px-2 py-0.5 rounded border" style="font-size:0.4rem; color:#6a6a8a; border-color:#2a2a3e; background:transparent; cursor:pointer;">CLOSE</button>
+            </div>
+            <div class="p-4 space-y-3">
+                <!-- Score + Key Metrics -->
+                <div class="grid grid-cols-4 gap-3">
+                    <div class="rounded p-3 text-center" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
+                        <div class="font-pixel mb-1" style="font-size:0.45rem; color:#6a6a8a;">QUALITY SCORE</div>
+                        <div id="insights-score" class="font-mono text-xl" style="color:var(--neon-purple);">--</div>
+                    </div>
+                    <div class="rounded p-3 text-center" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
+                        <div class="font-pixel mb-1" style="font-size:0.45rem; color:#6a6a8a;">TOOL COVERAGE</div>
+                        <div id="insights-tool-coverage" class="font-mono text-xl" style="color:var(--neon-cyan);">--</div>
+                    </div>
+                    <div class="rounded p-3 text-center" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
+                        <div class="font-pixel mb-1" style="font-size:0.45rem; color:#6a6a8a;">FINDING RATE</div>
+                        <div id="insights-finding-rate" class="font-mono text-xl" style="color:var(--neon-green);">--</div>
+                    </div>
+                    <div class="rounded p-3 text-center" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
+                        <div class="font-pixel mb-1" style="font-size:0.45rem; color:#6a6a8a;">TRAINING VALUE</div>
+                        <div id="insights-training-value" class="font-mono text-xl" style="color:var(--neon-orange);">--</div>
+                    </div>
+                </div>
+
+                <!-- Effective / Ineffective Tools -->
+                <div class="grid grid-cols-2 gap-3">
+                    <div class="rounded p-3" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
+                        <div class="font-pixel mb-2" style="font-size:0.45rem; color:var(--neon-green);">EFFECTIVE TOOLS (led to findings)</div>
+                        <div id="insights-effective-tools" class="font-mono" style="font-size:0.85rem; color:#c0c0d0;">--</div>
+                    </div>
+                    <div class="rounded p-3" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
+                        <div class="font-pixel mb-2" style="font-size:0.45rem; color:var(--neon-red);">INEFFECTIVE TOOLS (no findings)</div>
+                        <div id="insights-ineffective-tools" class="font-mono" style="font-size:0.85rem; color:#c0c0d0;">--</div>
+                    </div>
+                </div>
+
+                <!-- Tips -->
+                <div class="rounded p-3" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
+                    <div class="font-pixel mb-2" style="font-size:0.45rem; color:var(--neon-yellow);">TIPS FOR FUTURE RUNS</div>
+                    <ul id="insights-tips" class="font-mono space-y-1" style="font-size:0.85rem; color:#c0c0d0; list-style:none; padding:0;">
+                    </ul>
+                </div>
+
+                <!-- Phase Coverage -->
+                <div class="rounded p-3" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
+                    <div class="font-pixel mb-2" style="font-size:0.45rem; color:#6a6a8a;">PHASE COVERAGE</div>
+                    <div id="insights-phases" class="flex gap-2 flex-wrap"></div>
+                </div>
+            </div>
+        </section>
+
         </div><!-- /view-scanner -->
 
         <!-- ===== Reports View ===== -->
@@ -939,11 +1021,19 @@
                 <h2 class="font-pixel neon-text-cyan" style="font-size: 0.75rem; letter-spacing: 2px;">
                     SESSION REPORTS
                 </h2>
-                <button onclick="loadReportsList()" class="font-pixel px-3 py-1 rounded border text-xs"
-                    style="font-size:0.45rem; color:var(--neon-cyan); border-color:var(--neon-cyan); background:transparent; cursor:pointer;">
-                    &#8635; REFRESH
-                </button>
+                <div class="flex gap-2">
+                    <button onclick="loadReportsList()" class="font-pixel px-3 py-1 rounded border text-xs"
+                        style="font-size:0.45rem; color:var(--neon-cyan); border-color:var(--neon-cyan); background:transparent; cursor:pointer;">
+                        &#8635; REFRESH
+                    </button>
+                    <button onclick="exportTrainingData()" id="export-training-btn" class="font-pixel px-3 py-1 rounded border text-xs"
+                        style="font-size:0.45rem; color:var(--neon-purple); border-color:var(--neon-purple); background:transparent; cursor:pointer;">
+                        &#9881; EXPORT TRAINING DATA
+                    </button>
+                </div>
             </div>
+            <div id="export-training-status" class="hidden px-2 py-1 font-mono rounded"
+                style="font-size:0.8rem; background:rgba(139,92,246,0.1); border:1px solid rgba(139,92,246,0.3); color:var(--neon-purple);"></div>
 
             <!-- Reports Table -->
             <div class="cyber-panel neon-border-cyan rounded-lg">
@@ -956,9 +1046,10 @@
                 <!-- Table header -->
                 <div class="px-4 py-2 grid gap-2 font-pixel hidden lg:grid"
                     style="font-size:0.45rem; color:#6a6a8a; border-bottom: 1px solid var(--panel-border);
-                           grid-template-columns: 100px 1fr 90px 80px 70px 70px 90px 80px;">
+                           grid-template-columns: 100px 1fr 120px 90px 80px 70px 70px 90px 80px;">
                     <span>SESSION ID</span>
                     <span>TARGET</span>
+                    <span>MODEL</span>
                     <span>STATUS</span>
                     <span>TYPE</span>
                     <span>STEPS</span>
@@ -1021,7 +1112,7 @@
             <!-- Benchmark Header -->
             <div class="flex items-center justify-between">
                 <h2 class="font-pixel neon-text-cyan" style="font-size: 0.75rem; letter-spacing: 2px;">
-                    BENCHMARK — COLD vs WARM vs CHAIN
+                    BENCHMARK — STATELESS vs CUMULATIVE vs CASCADED
                 </h2>
                 <button onclick="loadBenchmarkHistory()" class="font-pixel px-3 py-1 rounded border text-xs"
                     style="font-size:0.45rem; color:var(--neon-cyan); border-color:var(--neon-cyan); background:transparent; cursor:pointer;">
@@ -1036,6 +1127,14 @@
                         <label class="block font-pixel mb-2" style="font-size:0.5rem; color:#6a6a8a;">TARGET URL</label>
                         <input id="bench-target" type="text" value="http://localhost:3000"
                             class="cyber-input rounded px-3 py-2" style="width:280px; font-size:0.85rem;">
+                        <div class="flex gap-2 mt-1">
+                            <button onclick="document.getElementById('bench-target').value='http://localhost:3000'; document.getElementById('bench-target-name').value='OWASP Juice Shop';"
+                                class="font-pixel px-2 py-0.5 rounded border"
+                                style="font-size:0.4rem; color:var(--neon-cyan); border-color:#2a2a3e; background:transparent; cursor:pointer;">Juice Shop</button>
+                            <button onclick="document.getElementById('bench-target').value='http://localhost:4280'; document.getElementById('bench-target-name').value='DVWA';"
+                                class="font-pixel px-2 py-0.5 rounded border"
+                                style="font-size:0.4rem; color:var(--neon-orange); border-color:#2a2a3e; background:transparent; cursor:pointer;">DVWA</button>
+                        </div>
                     </div>
                     <div>
                         <label class="block font-pixel mb-2" style="font-size:0.5rem; color:#6a6a8a;">TARGET NAME</label>
@@ -1044,7 +1143,7 @@
                     </div>
                     <div>
                         <label class="block font-pixel mb-2" style="font-size:0.5rem; color:#6a6a8a;">MAX TURNS</label>
-                        <input id="bench-max-turns" type="number" value="15" min="5" max="150"
+                        <input id="bench-max-turns" type="number" value="30" min="5" max="150"
                             class="cyber-input rounded px-3 py-2" style="width:80px; font-size:0.85rem;">
                     </div>
                     <div>
@@ -1056,7 +1155,7 @@
                     </div>
                 </div>
                 <p class="mt-2 font-mono" style="color:#4a4a5a; font-size:0.75rem;">
-                    Runs Cold Start → Warm Start → Chain Mode sequentially. Each session uses the same settings for fair comparison.
+                    Runs Stateless → Cumulative → Cascaded conditions sequentially. Each session uses the same settings for fair comparison.
                 </p>
             </div>
 
@@ -1067,16 +1166,16 @@
                     <span id="bench-status-text" class="font-mono" style="color:#00fff5; font-size:0.85rem;">Starting...</span>
                 </div>
                 <div class="grid grid-cols-3 gap-3">
-                    <div id="bench-cold-status" class="rounded p-3 text-center" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
-                        <div class="font-pixel mb-1" style="font-size:0.45rem; color:#6a6a8a;">COLD START</div>
+                    <div id="bench-stateless-status" class="rounded p-3 text-center" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
+                        <div class="font-pixel mb-1" style="font-size:0.45rem; color:#6a6a8a;">STATELESS</div>
                         <div class="font-mono" style="font-size:0.9rem; color:#4a4a5a;">Pending</div>
                     </div>
-                    <div id="bench-warm-status" class="rounded p-3 text-center" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
-                        <div class="font-pixel mb-1" style="font-size:0.45rem; color:#6a6a8a;">WARM START</div>
+                    <div id="bench-cumulative-status" class="rounded p-3 text-center" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
+                        <div class="font-pixel mb-1" style="font-size:0.45rem; color:#6a6a8a;">CUMULATIVE</div>
                         <div class="font-mono" style="font-size:0.9rem; color:#4a4a5a;">Pending</div>
                     </div>
-                    <div id="bench-chain-status" class="rounded p-3 text-center" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
-                        <div class="font-pixel mb-1" style="font-size:0.45rem; color:#6a6a8a;">CHAIN MODE</div>
+                    <div id="bench-cascaded-status" class="rounded p-3 text-center" style="background:rgba(13,13,21,0.8); border:1px solid #1a1a2e;">
+                        <div class="font-pixel mb-1" style="font-size:0.45rem; color:#6a6a8a;">CASCADED</div>
                         <div class="font-mono" style="font-size:0.9rem; color:#4a4a5a;">Pending</div>
                     </div>
                 </div>
@@ -1096,9 +1195,9 @@
                         <thead>
                             <tr style="border-bottom:1px solid #1a1a2e; color:#6a6a8a;">
                                 <th class="px-4 py-2 text-left font-pixel" style="font-size:0.45rem;">METRIC</th>
-                                <th class="px-4 py-2 text-center font-pixel" style="font-size:0.45rem; color:var(--neon-cyan);">COLD</th>
-                                <th class="px-4 py-2 text-center font-pixel" style="font-size:0.45rem; color:var(--neon-orange);">WARM</th>
-                                <th class="px-4 py-2 text-center font-pixel" style="font-size:0.45rem; color:var(--neon-purple);">CHAIN</th>
+                                <th class="px-4 py-2 text-center font-pixel" style="font-size:0.45rem; color:var(--neon-cyan);">STATELESS</th>
+                                <th class="px-4 py-2 text-center font-pixel" style="font-size:0.45rem; color:var(--neon-orange);">CUMULATIVE</th>
+                                <th class="px-4 py-2 text-center font-pixel" style="font-size:0.45rem; color:var(--neon-purple);">CASCADED</th>
                             </tr>
                         </thead>
                         <tbody id="bench-results-body">
@@ -1122,6 +1221,73 @@
 
         </div><!-- /view-benchmark -->
 
+        <!-- ===== Evaluation View (P5: Thesis Evaluation) ===== -->
+        <div id="view-evaluation" class="hidden space-y-5">
+
+            <!-- Header -->
+            <section class="cyber-panel neon-border-cyan rounded-lg p-5">
+                <div class="flex items-center justify-between mb-4">
+                    <h2 class="font-pixel text-lg" style="color: var(--neon-green);">&#9733; EVALUATION DASHBOARD</h2>
+                    <div class="flex items-center gap-3">
+                        <select id="eval-benchmark-select" onchange="loadEvalBenchmark(this.value)"
+                            class="cyber-input px-3 py-1.5 rounded text-sm" style="min-width: 250px;">
+                            <option value="">Select a completed benchmark...</option>
+                        </select>
+                        <button onclick="exportAllCharts()" class="cyber-btn px-3 py-1.5 rounded text-sm font-pixel"
+                            style="font-size:0.5rem; background:var(--neon-green); color:#000;">
+                            EXPORT CHARTS
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Comparison Cards -->
+                <div id="eval-cards" class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div class="text-center py-8" style="color:#3a3a4a; grid-column: 1/-1; font-size:0.85rem;">
+                        Select a benchmark to view evaluation results
+                    </div>
+                </div>
+            </section>
+
+            <!-- Charts Grid -->
+            <section class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div class="cyber-panel neon-border-cyan rounded-lg p-4">
+                    <h3 class="font-pixel text-sm mb-3" style="color:var(--neon-cyan); font-size:0.5rem;">F1 / PRECISION / RECALL</h3>
+                    <div id="eval-chart-f1" class="flex items-center justify-center" style="min-height:300px;">
+                        <span style="color:#3a3a4a; font-size:0.85rem;">No data</span>
+                    </div>
+                </div>
+                <div class="cyber-panel neon-border-cyan rounded-lg p-4">
+                    <h3 class="font-pixel text-sm mb-3" style="color:var(--neon-cyan); font-size:0.5rem;">SEVERITY DISTRIBUTION</h3>
+                    <div id="eval-chart-severity" class="flex items-center justify-center" style="min-height:300px;">
+                        <span style="color:#3a3a4a; font-size:0.85rem;">No data</span>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Statistical Tests + LaTeX -->
+            <section class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div class="cyber-panel neon-border-cyan rounded-lg p-4">
+                    <h3 class="font-pixel text-sm mb-3" style="color:var(--neon-cyan); font-size:0.5rem;">STATISTICAL TESTS</h3>
+                    <div id="eval-stats" style="font-size:0.85rem; color:#888;">
+                        Run a benchmark with multiple conditions to see statistical comparison
+                    </div>
+                </div>
+                <div class="cyber-panel neon-border-cyan rounded-lg p-4">
+                    <h3 class="font-pixel text-sm mb-3" style="color:var(--neon-cyan); font-size:0.5rem;">
+                        LATEX TABLE
+                        <button onclick="copyLatex()" class="ml-3 px-2 py-0.5 rounded text-xs"
+                            style="background:#222; color:var(--neon-green); border:1px solid #333; cursor:pointer;">
+                            COPY
+                        </button>
+                    </h3>
+                    <pre id="eval-latex" style="font-size:0.75rem; color:#888; overflow-x:auto; white-space:pre-wrap; max-height:300px;">
+Select a benchmark to generate LaTeX table
+                    </pre>
+                </div>
+            </section>
+
+        </div><!-- /view-evaluation -->
+
     </main>
 
     <!-- Scanline Overlay -->
@@ -1140,16 +1306,18 @@
 
         // ===== View Switching =====
         function switchView(view) {
-            const views = ['scanner', 'reports', 'benchmark'];
+            const views = ['scanner', 'reports', 'benchmark', 'evaluation'];
             const panels = {
                 scanner: document.getElementById('view-scanner'),
                 reports: document.getElementById('view-reports'),
                 benchmark: document.getElementById('view-benchmark'),
+                evaluation: document.getElementById('view-evaluation'),
             };
             const navs = {
                 scanner: document.getElementById('nav-scanner'),
                 reports: document.getElementById('nav-reports'),
                 benchmark: document.getElementById('nav-benchmark'),
+                evaluation: document.getElementById('nav-evaluation'),
             };
 
             views.forEach(v => {
@@ -1159,6 +1327,7 @@
 
             if (view === 'reports') loadReportsList();
             if (view === 'benchmark') loadBenchmarkHistory();
+            if (view === 'evaluation') loadEvalData();
         }
 
         // ===== Reports List =====
@@ -1207,7 +1376,7 @@
                         created: 'status-created'
                     }[s.status] || 'status-created';
 
-                    const typeCls = s.session_type === 'warm' ? 'type-warm' : 'type-cold';
+                    const typeCls = s.session_type === 'cumulative' ? 'type-cumulative' : 'type-stateless';
                     const duration = formatDuration(s.total_duration_ms);
 
                     const date = s.created_at ? new Date(s.created_at).toLocaleDateString('en-GB', {
@@ -1228,11 +1397,14 @@
                             ? 'var(--neon-yellow)'
                             : '#5a5a6a';
 
+                    const modelShort = (s.model || '---').split(':')[0].replace('qwen2.5-coder', 'q2.5c');
+
                     row.innerHTML = `
                         <span style="color:var(--neon-cyan); font-size:0.8rem;" title="${s.id}">${s.id.substring(0, 10)}…</span>
                         <span class="target-truncate" style="color:#c0c0d0;" title="${s.target_url || ''}">${s.target_url || '---'}</span>
+                        <span style="color:var(--neon-purple); font-size:0.75rem;" title="${s.model || ''}">${modelShort}</span>
                         <span><span class="status-badge ${statusCls}">${s.status}</span></span>
-                        <span><span class="type-badge ${typeCls}">${s.session_type || 'cold'}</span></span>
+                        <span><span class="type-badge ${typeCls}">${s.session_type || 'stateless'}</span></span>
                         <span style="color:#8888aa;">${s.total_steps || 0}</span>
                         <span style="color:${findingsColor};">${s.total_findings || 0}</span>
                         <span style="color:#8888aa; font-size:0.8rem;">${duration}<br><span style="font-size:0.7rem; color:#4a4a5a;">${date}</span></span>
@@ -1363,6 +1535,93 @@
                 text.textContent = 'API error';
                 text.style.color = 'var(--neon-red)';
             }
+
+            // Also check MCP status
+            try {
+                const mcpResp = await fetch('/api/mcp/status');
+                const mcpData = await mcpResp.json();
+                const mcpDot = document.getElementById('mcp-dot');
+                const mcpText = document.getElementById('mcp-text');
+                if (mcpData.connected) {
+                    mcpDot.style.background = 'var(--neon-green)';
+                    mcpDot.style.boxShadow = '0 0 6px var(--neon-green)';
+                    mcpText.textContent = `MCP (${mcpData.tools_count} tools)`;
+                    mcpText.style.color = 'var(--neon-green)';
+                    mcpDot.title = `MCP Server: ${mcpData.server} | Transport: ${mcpData.transport}`;
+                } else {
+                    mcpDot.style.background = 'var(--neon-orange)';
+                    mcpDot.style.boxShadow = '0 0 6px var(--neon-orange)';
+                    mcpText.textContent = 'MCP (fallback)';
+                    mcpText.style.color = 'var(--neon-orange)';
+                    mcpDot.title = 'MCP not connected — using direct tool execution';
+                }
+            } catch {
+                const mcpDot = document.getElementById('mcp-dot');
+                const mcpText = document.getElementById('mcp-text');
+                mcpDot.style.background = '#3a3a4a';
+                mcpText.textContent = 'MCP';
+                mcpText.style.color = '#5a5a6a';
+            }
+        }
+
+        // ===== Experiment Models (Thesis RQ2/RQ3) =====
+        async function loadExperimentModels() {
+            try {
+                const resp = await fetch('/api/experiment-models');
+                const models = await resp.json();
+                const select = document.getElementById('model-select');
+
+                // Remove existing thesis optgroup if any
+                const existing = select.querySelector('optgroup[label="Thesis Experiment"]');
+                if (existing) existing.remove();
+
+                // Add thesis experiment models as optgroup
+                const group = document.createElement('optgroup');
+                group.label = 'Thesis Experiment';
+                for (const [name, tag] of Object.entries(models)) {
+                    const opt = document.createElement('option');
+                    opt.value = tag;
+                    opt.textContent = name;
+                    group.appendChild(opt);
+                }
+                select.appendChild(group);
+
+                // Select the first experiment model
+                const firstTag = Object.values(models)[0];
+                if (firstTag) select.value = firstTag;
+            } catch (err) {
+                console.error('Failed to load experiment models:', err);
+            }
+        }
+
+        // ===== Export Training Data =====
+        async function exportTrainingData() {
+            const btn = document.getElementById('export-training-btn');
+            const statusEl = document.getElementById('export-training-status');
+            btn.disabled = true;
+            btn.textContent = 'EXPORTING...';
+            statusEl.classList.remove('hidden');
+            statusEl.textContent = 'Exporting training data...';
+
+            try {
+                const resp = await fetch('/api/thesis/export-training-data', { method: 'POST' });
+                const data = await resp.json();
+
+                if (data.error) {
+                    statusEl.textContent = `Error: ${data.error}`;
+                    statusEl.style.color = 'var(--neon-red)';
+                } else {
+                    statusEl.textContent = `Exported ${data.sessions || 0} sessions. Files: ${(data.files || []).join(', ') || 'check data/training/'}`;
+                    statusEl.style.color = 'var(--neon-green)';
+                }
+            } catch (err) {
+                statusEl.textContent = `Export failed: ${err.message}`;
+                statusEl.style.color = 'var(--neon-red)';
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '\u2699 EXPORT TRAINING DATA';
+                setTimeout(() => statusEl.classList.add('hidden'), 10000);
+            }
         }
 
         // ===== Model Selector =====
@@ -1373,23 +1632,37 @@
                 const select = document.getElementById('model-select');
                 select.innerHTML = '';
                 if (data.models && data.models.length > 0) {
+                    let hasSelected = false;
                     data.models.forEach(m => {
                         const opt = document.createElement('option');
                         opt.value = m;
                         opt.textContent = m;
-                        if (m === data.default || m.startsWith(data.default.split(':')[0])) {
+                        if (m === data.default) {
                             opt.selected = true;
+                            hasSelected = true;
                         }
                         select.appendChild(opt);
                     });
+                    // If no exact default match, select first model
+                    if (!hasSelected && select.options.length > 0) {
+                        select.options[0].selected = true;
+                    }
                 } else {
                     const opt = document.createElement('option');
-                    opt.value = data.default;
-                    opt.textContent = data.default + ' (not pulled)';
+                    opt.value = '';
+                    opt.textContent = 'No models found — run: ollama pull <model>';
+                    opt.disabled = true;
                     select.appendChild(opt);
                 }
             } catch (err) {
                 console.error('Failed to load models:', err);
+                const select = document.getElementById('model-select');
+                select.innerHTML = '';
+                const opt = document.createElement('option');
+                opt.value = '';
+                opt.textContent = 'Ollama unavailable';
+                opt.disabled = true;
+                select.appendChild(opt);
             }
         }
 
@@ -1478,11 +1751,11 @@
             const type = document.getElementById('session-type').value;
             const wrapper = document.getElementById('parent-session-wrapper');
             const chainProgress = document.getElementById('chain-progress');
-            if (type === 'warm') {
+            if (type === 'cumulative') {
                 wrapper.classList.remove('hidden');
                 chainProgress.classList.add('hidden');
                 loadParentSessions();
-            } else if (type === 'chain') {
+            } else if (type === 'cascaded') {
                 wrapper.classList.add('hidden');
                 chainProgress.classList.remove('hidden');
                 // Reset chain phase indicators
@@ -1523,7 +1796,7 @@
                     opt.value = s.id;
                     const date = new Date(s.created_at).toLocaleString('en-GB', { hour12: false });
                     const findings = s.total_findings || 0;
-                    const typeLabel = s.session_type === 'warm' ? ' [WARM]' : '';
+                    const typeLabel = s.session_type === 'cumulative' ? ' [CUMULATIVE]' : '';
                     opt.textContent = `${s.id} | ${s.target_url} | ${findings} findings${typeLabel} | ${date}`;
                     select.appendChild(opt);
                 }
@@ -1869,7 +2142,7 @@ ${htmlBody}
                     return;
                 }
 
-                // Normal cold/warm flow
+                // Normal stateless/cumulative flow
                 const resp = await fetch('/api/sessions', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -2007,7 +2280,69 @@ ${htmlBody}
                     `${String(mins).padStart(2,'0')}:${String(secs).padStart(2,'0')}`;
                 const pct = Math.round((data.turn / data.max_turns) * 100);
                 document.getElementById('progress-bar').style.width = `${pct}%`;
+            } else if (data.type === 'training_insights') {
+                showTrainingInsights(data.insights);
             }
+        }
+
+        function showTrainingInsights(insights) {
+            if (!insights) return;
+
+            const panel = document.getElementById('training-insights-panel');
+            panel.classList.remove('hidden');
+
+            // Grade badge
+            const gradeColors = { A: 'var(--neon-green)', B: 'var(--neon-cyan)', C: 'var(--neon-yellow)', D: 'var(--neon-orange)', F: 'var(--neon-red)' };
+            const gradeBadge = document.getElementById('insights-grade-badge');
+            gradeBadge.textContent = `Grade ${insights.quality_grade} — ${insights.training_value.toUpperCase()} training value`;
+            gradeBadge.style.color = gradeColors[insights.quality_grade] || 'var(--neon-purple)';
+
+            // Metrics
+            document.getElementById('insights-score').textContent = insights.quality_score + '/100';
+            document.getElementById('insights-score').style.color = gradeColors[insights.quality_grade] || 'var(--neon-purple)';
+            document.getElementById('insights-tool-coverage').textContent = Math.round(insights.tool_coverage * 100) + '%';
+            document.getElementById('insights-finding-rate').textContent = (insights.finding_rate * 100).toFixed(1) + '%';
+
+            const valueColors = { high: 'var(--neon-green)', medium: 'var(--neon-yellow)', low: 'var(--neon-red)' };
+            const valueEl = document.getElementById('insights-training-value');
+            valueEl.textContent = insights.training_value.toUpperCase();
+            valueEl.style.color = valueColors[insights.training_value] || 'var(--neon-orange)';
+
+            // Effective / Ineffective tools
+            document.getElementById('insights-effective-tools').textContent =
+                insights.effective_tools.length > 0 ? insights.effective_tools.join(', ') : 'None identified';
+            document.getElementById('insights-ineffective-tools').textContent =
+                insights.ineffective_tools.length > 0 ? insights.ineffective_tools.join(', ') : 'None';
+
+            // Tips
+            const tipsList = document.getElementById('insights-tips');
+            tipsList.innerHTML = '';
+            if (insights.tips.length > 0) {
+                insights.tips.forEach(tip => {
+                    const li = document.createElement('li');
+                    li.style.cssText = 'padding:4px 0; border-bottom:1px solid rgba(26,26,46,0.5);';
+                    li.innerHTML = `<span style="color:var(--neon-yellow); margin-right:6px;">&raquo;</span>${tip}`;
+                    tipsList.appendChild(li);
+                });
+            } else {
+                tipsList.innerHTML = '<li style="color:#5a5a6a;">No specific tips — great job!</li>';
+            }
+
+            // Phase coverage
+            const phasesEl = document.getElementById('insights-phases');
+            phasesEl.innerHTML = '';
+            const allPhases = ['recon', 'discovery', 'vuln_scan', 'exploitation'];
+            allPhases.forEach(phase => {
+                const covered = insights.phase_coverage.includes(phase);
+                const badge = document.createElement('span');
+                badge.className = 'font-pixel px-2 py-1 rounded';
+                badge.style.cssText = `font-size:0.45rem; border:1px solid ${covered ? 'var(--neon-green)' : '#2a2a3e'}; color:${covered ? 'var(--neon-green)' : '#4a4a5a'}; background:${covered ? 'rgba(0,255,65,0.1)' : 'transparent'};`;
+                badge.textContent = phase.toUpperCase().replace('_', ' ');
+                phasesEl.appendChild(badge);
+            });
+
+            // Log it
+            addLog(`[insights] Quality: ${insights.quality_score}/100 (${insights.quality_grade}) | Training value: ${insights.training_value} | ${insights.tips.length} tips`, 'log-report');
         }
 
         function updateChainPhase(phase, state) {
@@ -2131,7 +2466,7 @@ ${htmlBody}
                 document.getElementById('bench-log').innerHTML = '';
 
                 // Reset status indicators
-                ['cold', 'warm', 'chain'].forEach(phase => {
+                ['stateless', 'cumulative', 'cascaded'].forEach(phase => {
                     const el = document.getElementById(`bench-${phase}-status`);
                     el.querySelector('.font-mono').textContent = 'Pending';
                     el.querySelector('.font-mono').style.color = '#4a4a5a';
@@ -2233,9 +2568,9 @@ ${htmlBody}
                 `Ground Truth: ${data.ground_truth_count} known vulnerabilities`;
 
             const body = document.getElementById('bench-results-body');
-            const cold = data.cold || {};
-            const warm = data.warm || {};
-            const chain = data.chain || {};
+            const cold = data.stateless || data.cold || {};
+            const warm = data.cumulative || data.warm || {};
+            const chain = data.cascaded || data.chain || {};
 
             function bestOf3(c, w, ch, higherIsBetter = true) {
                 const vals = [c, w, ch].filter(v => v !== null && v !== undefined && v !== '---');
@@ -2348,6 +2683,204 @@ ${htmlBody}
                 });
             } catch {
                 container.innerHTML = '<div class="px-4 py-4 text-center" style="color:#ff4444; font-size:0.85rem;">Failed to load history</div>';
+            }
+        }
+
+        // ===== Evaluation Tab =====
+        async function loadEvalData() {
+            const select = document.getElementById('eval-benchmark-select');
+            try {
+                const resp = await fetch('/api/benchmarks');
+                const benchmarks = await resp.json();
+                select.innerHTML = '<option value="">Select a completed benchmark...</option>';
+                (Array.isArray(benchmarks) ? benchmarks : []).forEach(b => {
+                    if (b.status === 'completed' || b.status === 'finished') {
+                        const opt = document.createElement('option');
+                        opt.value = b.id;
+                        opt.textContent = `${b.id} — ${b.target_name || b.target_url} (${b.status})`;
+                        select.appendChild(opt);
+                    }
+                });
+            } catch(e) {
+                console.error('Failed to load benchmarks for eval:', e);
+            }
+        }
+
+        async function loadEvalBenchmark(benchmarkId) {
+            if (!benchmarkId) return;
+            await Promise.all([
+                renderEvalCards(benchmarkId),
+                loadEvalCharts(benchmarkId),
+                loadEvalLatex(benchmarkId),
+            ]);
+        }
+
+        async function renderEvalCards(benchmarkId) {
+            const container = document.getElementById('eval-cards');
+            try {
+                const resp = await fetch(`/api/benchmarks/${benchmarkId}`);
+                const data = await resp.json();
+                if (!data) { container.innerHTML = '<div style="color:#666;">No data</div>'; return; }
+
+                // Get metrics for each session
+                const sessions = [];
+                for (const stype of ['cold_session_id', 'warm_session_id']) {
+                    const sid = data[stype];
+                    if (sid) {
+                        try {
+                            const mResp = await fetch(`/api/benchmark/${sid}/metrics?target_name=${encodeURIComponent(data.target_name || 'OWASP Juice Shop')}`);
+                            const metrics = await mResp.json();
+                            sessions.push(metrics);
+                        } catch(e) { console.warn('Metrics fetch failed for', sid); }
+                    }
+                }
+
+                if (sessions.length === 0) {
+                    container.innerHTML = '<div style="color:#666; grid-column:1/-1; text-align:center;">No session metrics available</div>';
+                    return;
+                }
+
+                container.innerHTML = sessions.map(m => {
+                    const typeLabel = (m.session_type || 'unknown').toUpperCase();
+                    const typeColor = m.session_type === 'stateless' || m.session_type === 'cold' ? '#00d4ff' : m.session_type === 'cumulative' || m.session_type === 'warm' ? '#ff00ff' : '#ffaa00';
+                    return `
+                    <div class="cyber-panel rounded-lg p-4" style="border:1px solid ${typeColor}33;">
+                        <div class="font-pixel text-center mb-3" style="color:${typeColor}; font-size:0.55rem;">${typeLabel}</div>
+                        <div class="grid grid-cols-2 gap-2" style="font-size:0.8rem;">
+                            <div style="color:#888;">F1 Score</div>
+                            <div class="font-mono text-right" style="color:var(--neon-green);">${(m.f1_score || 0).toFixed(3)}</div>
+                            <div style="color:#888;">Precision</div>
+                            <div class="font-mono text-right">${(m.precision || 0).toFixed(3)}</div>
+                            <div style="color:#888;">Recall</div>
+                            <div class="font-mono text-right">${(m.recall || 0).toFixed(3)}</div>
+                            <div style="color:#888;">TP / FP</div>
+                            <div class="font-mono text-right">${m.true_positives || 0} / ${m.false_positives || 0}</div>
+                            <div style="color:#888;">Missed</div>
+                            <div class="font-mono text-right" style="color:#ff4444;">${m.missed_vulns || 0}</div>
+                            <div style="color:#888;">Tools Used</div>
+                            <div class="font-mono text-right">${m.unique_tools_used || 0} / ${m.total_tools_available || 0}</div>
+                            <div style="color:#888;">Duration</div>
+                            <div class="font-mono text-right">${formatDuration(m.total_duration_ms)}</div>
+                        </div>
+                    </div>`;
+                }).join('');
+
+                // Load stats comparison if we have 2+ sessions
+                if (sessions.length >= 2) {
+                    loadEvalStats(sessions);
+                }
+            } catch(e) {
+                container.innerHTML = `<div style="color:#ff4444; grid-column:1/-1;">${e.message}</div>`;
+            }
+        }
+
+        async function loadEvalCharts(benchmarkId) {
+            // F1 chart
+            const f1Container = document.getElementById('eval-chart-f1');
+            try {
+                const resp = await fetch(`/api/eval/charts/f1?benchmark_id=${benchmarkId}`);
+                const data = await resp.json();
+                if (data.chart) {
+                    f1Container.innerHTML = `<img src="data:image/png;base64,${data.chart}" alt="F1 Chart" style="max-width:100%; border-radius:4px;">`;
+                } else {
+                    f1Container.innerHTML = '<span style="color:#666;">Chart generation failed</span>';
+                }
+            } catch(e) {
+                f1Container.innerHTML = `<span style="color:#666;">Charts not available (install matplotlib)</span>`;
+            }
+
+            // Severity chart
+            const sevContainer = document.getElementById('eval-chart-severity');
+            try {
+                const resp = await fetch(`/api/eval/charts/severity?benchmark_id=${benchmarkId}`);
+                const data = await resp.json();
+                if (data.chart) {
+                    sevContainer.innerHTML = `<img src="data:image/png;base64,${data.chart}" alt="Severity Chart" style="max-width:100%; border-radius:4px;">`;
+                } else {
+                    sevContainer.innerHTML = '<span style="color:#666;">Chart generation failed</span>';
+                }
+            } catch(e) {
+                sevContainer.innerHTML = `<span style="color:#666;">Charts not available (install matplotlib)</span>`;
+            }
+        }
+
+        async function loadEvalStats(sessions) {
+            const container = document.getElementById('eval-stats');
+            if (sessions.length < 2) {
+                container.innerHTML = '<div style="color:#666;">Need 2+ sessions for statistical comparison</div>';
+                return;
+            }
+
+            try {
+                const resp = await fetch('/api/eval/stats/compare', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        session_ids_a: [sessions[0].session_id],
+                        session_ids_b: [sessions[1].session_id],
+                        metric_keys: ['f1_score', 'precision', 'recall', 'tool_coverage']
+                    })
+                });
+                const data = await resp.json();
+
+                let html = '<div class="space-y-2" style="font-size:0.8rem;">';
+                html += `<div style="color:var(--neon-green);">Comparing ${data.n_a || '?'} vs ${data.n_b || '?'} sessions</div>`;
+
+                if (data.comparison) {
+                    for (const [key, val] of Object.entries(data.comparison)) {
+                        const sig = val.paired_t_test?.significant ? '✓ Significant' : '✗ Not significant';
+                        const sigColor = val.paired_t_test?.significant ? '#00ff41' : '#666';
+                        const pVal = val.paired_t_test?.p_value?.toFixed(4) || '---';
+                        html += `
+                        <div style="border-bottom:1px solid #1a1a2a; padding:4px 0;">
+                            <span style="color:#aaa;">${key}</span>
+                            <span class="ml-2 font-mono" style="color:${sigColor}; font-size:0.75rem;">${sig} (p=${pVal})</span>
+                        </div>`;
+                    }
+                }
+                html += '</div>';
+                container.innerHTML = html;
+            } catch(e) {
+                container.innerHTML = `<div style="color:#666;">Stats not available: ${e.message}</div>`;
+            }
+        }
+
+        async function loadEvalLatex(benchmarkId) {
+            const container = document.getElementById('eval-latex');
+            try {
+                const resp = await fetch(`/api/eval/latex?benchmark_id=${benchmarkId}`);
+                const data = await resp.json();
+                if (data.latex) {
+                    container.textContent = data.latex;
+                } else {
+                    container.textContent = 'LaTeX generation failed';
+                }
+            } catch(e) {
+                container.textContent = 'LaTeX not available (run a benchmark first)';
+            }
+        }
+
+        function copyLatex() {
+            const latex = document.getElementById('eval-latex').textContent;
+            navigator.clipboard.writeText(latex).then(() => {
+                const btn = event.target;
+                const orig = btn.textContent;
+                btn.textContent = 'COPIED!';
+                btn.style.color = '#00ff41';
+                setTimeout(() => { btn.textContent = orig; btn.style.color = 'var(--neon-green)'; }, 1500);
+            });
+        }
+
+        async function exportAllCharts() {
+            const benchmarkId = document.getElementById('eval-benchmark-select').value;
+            if (!benchmarkId) { alert('Select a benchmark first'); return; }
+            // Trigger server-side chart export (saves PNGs to data/figures/)
+            try {
+                const resp = await fetch(`/api/eval/charts/f1?benchmark_id=${benchmarkId}&fmt=png`);
+                const resp2 = await fetch(`/api/eval/charts/severity?benchmark_id=${benchmarkId}&fmt=png`);
+                alert('Charts exported to data/figures/');
+            } catch(e) {
+                alert('Export failed: ' + e.message);
             }
         }
 

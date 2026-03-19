@@ -1,0 +1,51 @@
+# Axolotl QLoRA — Qwen2.5-Coder-32B-Instruct
+# Thesis: RQ2 (LoRA fine-tuning), RQ3 (32B model size)
+# Usage: axolotl train scripts/qlora_configs/qwen25_coder_32b.yml
+
+base_model: Qwen/Qwen2.5-Coder-32B-Instruct
+model_type: AutoModelForCausalLM
+tokenizer_type: AutoTokenizer
+
+load_in_4bit: true
+adapter: qlora
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+datasets:
+  - path: data/training/pentest_sharegpt_latest.jsonl
+    type: sharegpt
+    conversation: conversations
+
+sequence_len: 2048
+pad_to_sequence_len: true
+
+num_epochs: 3
+micro_batch_size: 1
+gradient_accumulation_steps: 32
+learning_rate: 2.0e-4
+lr_scheduler: cosine
+warmup_ratio: 0.1
+optimizer: paged_adamw_8bit
+
+bf16: true
+gradient_checkpointing: true
+flash_attention: true
+
+output_dir: ./models/qwen25-coder-32b-pentest-lora
+
+val_set_size: 0.05
+eval_steps: 50
+save_steps: 100
+
+logging_steps: 10
+wandb_project: erlik-pentest-finetune
+wandb_run_name: qwen25-coder-32b

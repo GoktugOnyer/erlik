@@ -1,0 +1,69 @@
+# Axolotl QLoRA Configuration for Erlik Pentest Agent Fine-Tuning
+#
+# This config trains a LoRA adapter on top of Qwen2.5-Coder-7B-Instruct
+# using pentest session data exported by export_training_data.py.
+#
+# Thesis Reference: RQ2 (LoRA fine-tuning vs baseline)
+#
+# Usage:
+#   1. Export training data: python scripts/export_training_data.py --format sharegpt
+#   2. Update 'path' below to point to the exported JSONL file
+#   3. Train: axolotl train scripts/qlora_config.yml
+#   4. Merge: axolotl merge scripts/qlora_config.yml
+#   5. Convert to Ollama: ollama create erlik-pentest -f Modelfile
+
+# Base model
+base_model: Qwen/Qwen2.5-Coder-7B-Instruct
+model_type: AutoModelForCausalLM
+tokenizer_type: AutoTokenizer
+
+# QLoRA configuration
+load_in_4bit: true
+adapter: qlora
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+# Dataset
+datasets:
+  - path: data/training/pentest_sharegpt_latest.jsonl
+    type: sharegpt
+    conversation: conversations
+
+# Tokenization
+sequence_len: 4096
+pad_to_sequence_len: true
+
+# Training hyperparameters
+num_epochs: 3
+micro_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 2.0e-4
+lr_scheduler: cosine
+warmup_ratio: 0.1
+optimizer: paged_adamw_8bit
+
+# Performance
+bf16: true
+gradient_checkpointing: true
+flash_attention: true
+
+# Output
+output_dir: ./models/qwen25-coder-7b-pentest-lora
+
+# Evaluation
+val_set_size: 0.05
+eval_steps: 50
+save_steps: 100
+
+# Logging
+logging_steps: 10
+wandb_project: erlik-pentest-finetune

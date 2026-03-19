@@ -7,6 +7,12 @@ services:
     networks:
       - pentest-net
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   kali-tools:
     build:
@@ -14,8 +20,10 @@ services:
       dockerfile: Dockerfile.kali
     container_name: kali-tools
     depends_on:
-      - juice-shop
-      - zap
+      juice-shop:
+        condition: service_healthy
+      zap:
+        condition: service_healthy
     networks:
       - pentest-net
     environment:
@@ -24,18 +32,70 @@ services:
     stdin_open: true
     tty: true
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "which", "nmap"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
   zap:
     image: ghcr.io/zaproxy/zaproxy:stable
     container_name: zap
     depends_on:
-      - juice-shop
+      juice-shop:
+        condition: service_healthy
     networks:
       - pentest-net
     ports:
       - "8090:8080"
     command: zap.sh -daemon -host 0.0.0.0 -port 8080 -config api.addrs.addr.name=.* -config api.addrs.addr.regex=true -config api.disablekey=true
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Tier 2 evaluation target (out-of-distribution: PHP/MySQL stack)
+  dvwa:
+    image: ghcr.io/digininja/dvwa:latest
+    container_name: dvwa
+    depends_on:
+      dvwa-db:
+        condition: service_healthy
+    ports:
+      - "4280:80"
+    networks:
+      - pentest-net
+    environment:
+      - DB_SERVER=dvwa-db
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:80"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  dvwa-db:
+    image: mysql:8.0
+    container_name: dvwa-db
+    networks:
+      - pentest-net
+    environment:
+      - MYSQL_ROOT_PASSWORD=dvwa
+      - MYSQL_DATABASE=dvwa
+      - MYSQL_USER=dvwa
+      - MYSQL_PASSWORD=dvwa
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
 networks:
   pentest-net:

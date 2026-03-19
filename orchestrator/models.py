@@ -11,6 +11,12 @@ class ScopeMode(str, Enum):
     auth_bypass = "auth_bypass"
 
 
+class ExperimentCondition(str, Enum):
+    stateless = "stateless"
+    cumulative = "cumulative"
+    cascaded = "cascaded"
+
+
 class SessionCreate(BaseModel):
     target_url: str
     scope_mode: ScopeMode = ScopeMode.full
@@ -18,18 +24,20 @@ class SessionCreate(BaseModel):
     model: str = "qwen2.5-coder:7b-instruct-q4_K_M"
     enabled_tools: list[str] = [
         "nmap", "ffuf", "sqlmap", "nuclei", "nikto",
-        "gobuster", "dirb", "wfuzz", "whatweb", "wafw00f",
-        "hydra", "curl", "netcat", "whois",
-        "xsstrike", "dalfox", "commix", "crlfuzz", "arjun",
+        "gobuster", "feroxbuster", "dirb", "wfuzz", "whatweb", "wafw00f",
+        "hydra", "commix", "arjun", "curl", "netcat", "whois",
+        "xsstrike", "dalfox", "crlfuzz",
         "john", "hashcat", "jwt_tool",
         "sslyze", "testssl",
         "playwright", "zap-cli", "pw-crawl",
+        "httpx", "paramspider", "gau",
+        "katana", "subfinder", "amass", "interactsh-client",
     ]
-    session_type: str = "cold"
+    session_type: str = "stateless"
     parent_session_id: Optional[str] = None
     vuln_category: Optional[str] = None
     no_timeout: bool = False
-    max_turns: int = 15  # 0 = unlimited (capped at 150 for safety)
+    max_turns: int = 30  # 0 = unlimited (capped at 150 for safety)
 
 
 class SessionResponse(BaseModel):
@@ -41,7 +49,7 @@ class SessionResponse(BaseModel):
     enabled_tools: str
     status: str
     created_at: str
-    session_type: str = "cold"
+    session_type: str = "stateless"
     parent_session_id: Optional[str] = None
     vuln_category: Optional[str] = None
     total_duration_ms: Optional[int] = None
@@ -88,7 +96,7 @@ class ReportResponse(BaseModel):
 
 
 class SessionMetrics(BaseModel):
-    """Per-session thesis data for warm vs cold comparison."""
+    """Per-session thesis data for experimental condition comparison."""
     session_id: str
     target_url: str
     session_type: str
@@ -112,14 +120,16 @@ class ChainCreate(BaseModel):
     model: str = "qwen2.5-coder:7b-instruct-q4_K_M"
     enabled_tools: list[str] = [
         "nmap", "ffuf", "sqlmap", "nuclei", "nikto",
-        "gobuster", "dirb", "wfuzz", "whatweb", "wafw00f",
-        "hydra", "curl", "netcat", "whois",
-        "xsstrike", "dalfox", "commix", "crlfuzz", "arjun",
+        "gobuster", "feroxbuster", "dirb", "wfuzz", "whatweb", "wafw00f",
+        "hydra", "commix", "arjun", "curl", "netcat", "whois",
+        "xsstrike", "dalfox", "crlfuzz",
         "john", "hashcat", "jwt_tool",
         "sslyze", "testssl",
         "playwright", "zap-cli", "pw-crawl",
+        "httpx", "paramspider", "gau",
+        "katana", "subfinder", "amass", "interactsh-client",
     ]
-    max_turns_per_session: int = 15
+    max_turns_per_session: int = 30
     no_timeout: bool = False
     auto_progress: bool = True
 
@@ -154,18 +164,21 @@ class ChainSessionSummary(BaseModel):
 class BenchmarkCreate(BaseModel):
     target_url: str
     target_name: str = "OWASP Juice Shop"
-    max_turns: int = 15
+    max_turns: int = 30
     no_timeout: bool = False
     model: str = "qwen2.5-coder:7b-instruct-q4_K_M"
     system_prompt: str = ""
+    experiment_condition: str = "cascaded"  # "stateless" | "cumulative" | "cascaded"
     enabled_tools: list[str] = [
         "nmap", "ffuf", "sqlmap", "nuclei", "nikto",
-        "gobuster", "dirb", "wfuzz", "whatweb", "wafw00f",
-        "hydra", "curl", "netcat", "whois",
-        "xsstrike", "dalfox", "commix", "crlfuzz", "arjun",
+        "gobuster", "feroxbuster", "dirb", "wfuzz", "whatweb", "wafw00f",
+        "hydra", "commix", "arjun", "curl", "netcat", "whois",
+        "xsstrike", "dalfox", "crlfuzz",
         "john", "hashcat", "jwt_tool",
         "sslyze", "testssl",
         "playwright", "zap-cli", "pw-crawl",
+        "httpx", "paramspider", "gau",
+        "katana", "subfinder", "amass", "interactsh-client",
     ]
 
 
@@ -200,9 +213,11 @@ class BenchmarkResponse(BaseModel):
     status: str
     model: str
     max_turns: int
-    cold: Optional[BenchmarkSessionResult] = None
-    warm: Optional[BenchmarkSessionResult] = None
-    chain: Optional[BenchmarkSessionResult] = None
+    experiment_condition: str = "cascaded"
+    # Thesis-aligned fields (RQ4 experimental conditions)
+    stateless: Optional[BenchmarkSessionResult] = None
+    cumulative: Optional[BenchmarkSessionResult] = None
+    cascaded: Optional[BenchmarkSessionResult] = None
     ground_truth_count: int = 0
     created_at: str
     completed_at: Optional[str] = None

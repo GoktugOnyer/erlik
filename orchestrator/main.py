@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import uuid
 import asyncio
+import sys
 import time
 import json
 import re
@@ -20,12 +23,23 @@ from orchestrator.models import (
 )
 from orchestrator import llm_client
 from orchestrator.tool_executor import execute_tool, check_container_running
+from orchestrator.mcp_client import PentestMCPClient
+
+# MCP client for tool dispatch (thesis: MCP-based orchestration layer)
+mcp_client = PentestMCPClient()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    # Connect to MCP pentest tools server
+    try:
+        await asyncio.wait_for(mcp_client.connect(), timeout=10.0)
+    except (Exception, asyncio.TimeoutError) as e:
+        print(f"[WARNING] MCP client failed to connect: {e}. Falling back to direct tool execution.")
     yield
+    # Disconnect MCP client on shutdown
+    await mcp_client.disconnect()
 
 
 app = FastAPI(title="Erlik Pentest Agent", lifespan=lifespan)
@@ -157,6 +171,84 @@ PRESET_PROMPTS = {
             "- Report findings as you discover them, don't wait until the end"
         ),
     },
+    "api_security": {
+        "label": "Mission: API Security Assessment",
+        "prompt": (
+            "MISSION: Discover and test all REST/GraphQL API endpoints for security vulnerabilities.\n\n"
+            "FOCUS AREAS:\n"
+            "- Discover REST API endpoints (/api/, /rest/, /graphql)\n"
+            "- Test for IDOR (Insecure Direct Object Reference) by manipulating IDs in URLs\n"
+            "- Test for broken authentication and missing authorization on API endpoints\n"
+            "- Check for mass assignment (adding extra fields in POST/PUT requests)\n"
+            "- Look for sensitive data exposure in API responses (emails, passwords, tokens)\n"
+            "- Test for rate limiting and resource exhaustion\n\n"
+            "METHODOLOGY:\n"
+            "1. Discovery — crawl and enumerate all API routes with gobuster, ffuf, pw-crawl\n"
+            "2. Mapping — curl each endpoint to understand request/response schemas\n"
+            "3. Auth Testing — access endpoints without authentication, with low-priv tokens\n"
+            "4. IDOR Testing — change numeric IDs in /api/Users/1, /rest/basket/2, etc.\n"
+            "5. Injection — test parameters with sqlmap, check for NoSQL injection with curl\n\n"
+            "DECISION GUIDANCE:\n"
+            "- YOU decide which endpoints to test and in what order\n"
+            "- Start by discovering all API routes, then systematically test each one\n"
+            "- For each endpoint with an ID parameter, try accessing other users' data\n"
+            "- Check if API responses expose more data than the UI shows\n"
+            "- Test PUT/POST endpoints for mass assignment by adding role/isAdmin fields"
+        ),
+    },
+    "jwt_token": {
+        "label": "Mission: JWT & Token Security",
+        "prompt": (
+            "MISSION: Analyze and exploit JWT token security weaknesses.\n\n"
+            "FOCUS AREAS:\n"
+            "- Discover authentication endpoints and obtain valid JWT tokens\n"
+            "- Analyze JWT structure (header, payload, signature)\n"
+            "- Test 'none' algorithm bypass (remove signature, set alg to none)\n"
+            "- Attempt JWT secret cracking with common passwords\n"
+            "- Test claim tampering (change role, userId, isAdmin)\n"
+            "- Check for token expiration and refresh vulnerabilities\n\n"
+            "METHODOLOGY:\n"
+            "1. Obtain Token — login with known/default credentials using curl\n"
+            "2. Decode — use jwt_tool to analyze the token structure\n"
+            "3. None Algorithm — test jwt_tool -M at (algorithm tamper) attacks\n"
+            "4. Secret Cracking — use jwt_tool -C -d /usr/share/wordlists/rockyou.txt\n"
+            "5. Privilege Escalation — forge tokens with admin role, test access\n\n"
+            "AVAILABLE RESOURCES:\n"
+            "- jwt_tool for JWT analysis and attacks\n"
+            "- curl for token-based API requests (Authorization: Bearer <token>)\n"
+            "- Wordlists: /usr/share/wordlists/rockyou.txt for secret cracking\n\n"
+            "DECISION GUIDANCE:\n"
+            "- First obtain a valid JWT by logging in\n"
+            "- Always try 'none' algorithm attack first (easiest win)\n"
+            "- If secret is cracked, forge admin token and access admin endpoints\n"
+            "- Test every privileged endpoint with both normal and forged tokens"
+        ),
+    },
+    "ssrf_hunter": {
+        "label": "Mission: SSRF & File Inclusion",
+        "prompt": (
+            "MISSION: Test for Server-Side Request Forgery, Local File Inclusion, and directory traversal.\n\n"
+            "FOCUS AREAS:\n"
+            "- Find endpoints that accept URL or file path parameters\n"
+            "- Test for SSRF by providing internal URLs (http://localhost, http://127.0.0.1)\n"
+            "- Test for LFI using path traversal sequences (../../etc/passwd)\n"
+            "- Test null byte injection (%00) to bypass file type filters\n"
+            "- Check for file download/upload endpoints\n"
+            "- Test for open redirects that could be chained with SSRF\n\n"
+            "METHODOLOGY:\n"
+            "1. Surface Discovery — find all endpoints accepting URL/file/path parameters\n"
+            "2. SSRF Testing — submit internal URLs, cloud metadata (169.254.169.254)\n"
+            "3. LFI Testing — traverse paths with ../, try null bytes (%00)\n"
+            "4. File Operations — test upload/download for path traversal\n"
+            "5. Chaining — combine open redirect + SSRF for impact\n\n"
+            "DECISION GUIDANCE:\n"
+            "- Focus on parameters named: url, file, path, page, redirect, to, src, href\n"
+            "- Try both encoded and non-encoded traversal sequences\n"
+            "- Check /ftp directory for null byte bypass opportunities\n"
+            "- Test redirect endpoints with external URLs\n"
+            "- Report each traversal/inclusion finding immediately"
+        ),
+    },
     "custom": {
         "label": "Custom (Freeform)",
         "prompt": "",
@@ -197,18 +289,18 @@ running_tasks: dict[str, asyncio.Task] = {}
 
 # --- Agent Loop ---
 
-DEFAULT_MAX_TURNS = 15   # default LLM round-trips per session
+DEFAULT_MAX_TURNS = 30   # default LLM round-trips per session (increased for thorough scans)
 ABSOLUTE_MAX_TURNS = 150  # safety cap — thesis spec maximum (prevents infinite loops)
 
 # --- Tool Phase Categories for Enforcement ---
 TOOL_PHASES = {
-    "recon": {"nmap", "whatweb", "nikto", "wafw00f", "whois", "sslyze", "testssl"},
-    "discovery": {"gobuster", "ffuf", "dirb", "wfuzz", "arjun", "pw-crawl"},
+    "recon": {"nmap", "whatweb", "nikto", "wafw00f", "whois", "sslyze", "testssl", "httpx", "katana", "subfinder", "amass"},
+    "discovery": {"gobuster", "ffuf", "feroxbuster", "dirb", "wfuzz", "arjun", "pw-crawl", "paramspider", "gau"},
     "vuln_scan": {"nuclei", "sqlmap", "xsstrike", "dalfox", "commix", "crlfuzz", "zap-cli"},
-    "exploitation": {"curl", "hydra", "john", "hashcat", "jwt_tool"},
+    "exploitation": {"curl", "hydra", "john", "hashcat", "jwt_tool", "interactsh-client"},
 }
-MIN_PHASES_BEFORE_DONE = 3  # must cover at least 3 of 4 phases before "done" is accepted
-DEFAULT_MIN_TURNS_BEFORE_DONE = 8   # base min tools before "done" is accepted (scales with max_turns)
+MIN_PHASES_BEFORE_DONE = 4  # must cover all 4 phases before "done" is accepted
+DEFAULT_MIN_TURNS_BEFORE_DONE = 12  # base min tools before "done" is accepted (scales with max_turns)
 
 # --- Chain Mode Phase Definitions ---
 CHAIN_PHASES = ["recon", "discovery", "vuln_scan", "exploitation"]
@@ -592,15 +684,62 @@ def _auto_detect_findings(tool_name: str, output: str, command: str) -> list[dic
                 })
                 break  # one finding per tool run
 
-    # --- curl: data exposure detection ---
+    # --- curl: data exposure + CORS + traversal + IDOR + redirect detection ---
     elif tool_name == "curl":
         output_lower = output.lower()
+        url_match = re.search(r'(https?://\S+)', command)
+        url = url_match.group(1) if url_match else ""
+
+        # CORS Misconfiguration
+        if "access-control-allow-origin: *" in output_lower or "access-control-allow-origin:*" in output_lower:
+            findings.append({
+                "vuln_type": "CORS Misconfiguration",
+                "severity": "medium",
+                "url": url,
+                "parameter": "",
+                "evidence": "Access-Control-Allow-Origin: * allows cross-domain data theft",
+            })
+
+        # Directory Traversal (LFI indicators)
+        if "root:x:0:0" in output or "/etc/passwd" in output_lower or "root:0:0" in output:
+            findings.append({
+                "vuln_type": "Directory Traversal",
+                "severity": "high",
+                "url": url,
+                "parameter": "",
+                "evidence": "Path traversal confirmed — /etc/passwd contents exposed",
+            })
+
+        # IDOR detection (multiple user records in API response)
+        if any(pattern in output_lower for pattern in ['"userid"', '"user_id"', '"basketid"']):
+            ids_found = re.findall(r'"(?:userId|user_id|basketId|id)"\s*:\s*(\d+)', output)
+            unique_ids = set(ids_found)
+            if len(unique_ids) > 1:
+                findings.append({
+                    "vuln_type": "IDOR",
+                    "severity": "high",
+                    "url": url,
+                    "parameter": "id",
+                    "evidence": f"Multiple user/basket IDs exposed: {sorted(unique_ids)[:5]}",
+                })
+
+        # Open Redirect
+        if "-v" in command or "--verbose" in command or "-i" in command:
+            redirect_match = re.search(r'[Ll]ocation:\s*(https?://\S+)', output)
+            if redirect_match:
+                location = redirect_match.group(1)
+                if url and not location.startswith(url.split("/")[0] + "//" + url.split("/")[2]):
+                    findings.append({
+                        "vuln_type": "Open Redirect",
+                        "severity": "low",
+                        "url": url,
+                        "parameter": "redirect",
+                        "evidence": f"Server redirects to external URL: {location[:200]}",
+                    })
+
         # Exposed user data (emails, passwords in API responses)
         if ('"email"' in output_lower and '"password"' in output_lower) or \
            ('"email"' in output_lower and ('"role"' in output_lower or '"isadmin"' in output_lower)):
-            url_match = re.search(r'(https?://\S+)', command)
-            url = url_match.group(1) if url_match else ""
-            # Count emails found
             emails = re.findall(r'"email"\s*:\s*"([^"]+)"', output)
             evidence = f"API exposes user data: {len(emails)} user records found"
             if emails:
@@ -612,12 +751,10 @@ def _auto_detect_findings(tool_name: str, output: str, command: str) -> list[dic
                 "parameter": "",
                 "evidence": evidence,
             })
+
         # Stack trace / error disclosure
-        elif "stacktrace" in output_lower or "stack trace" in output_lower or \
+        if "stacktrace" in output_lower or "stack trace" in output_lower or \
                 ("error" in output_lower and ("express" in output_lower or "node" in output_lower)):
-            url_match = re.search(r'(https?://\S+)', command)
-            url = url_match.group(1) if url_match else ""
-            # Extract the error type
             err_match = re.search(r'<h2><em>\d+</em>\s*(.+?)</h2>', output)
             err_msg = err_match.group(1).strip() if err_match else "Server error with stack trace"
             findings.append({
@@ -628,17 +765,92 @@ def _auto_detect_findings(tool_name: str, output: str, command: str) -> list[dic
                 "evidence": err_msg[:300],
             })
 
+        # Exposed Prometheus metrics
+        if "/metrics" in command and ("process_cpu" in output_lower or "nodejs_heap" in output_lower or "http_request" in output_lower):
+            findings.append({
+                "vuln_type": "Exposed Metrics",
+                "severity": "info",
+                "url": url,
+                "parameter": "",
+                "evidence": "Prometheus metrics endpoint exposed — leaks internal app stats",
+            })
+
+        # Exposed API docs (Swagger/OpenAPI)
+        if ("swagger" in output_lower or '"openapi"' in output_lower or '"paths"' in output_lower) and "/api-docs" in command.lower():
+            findings.append({
+                "vuln_type": "Exposed API Documentation",
+                "severity": "low",
+                "url": url,
+                "parameter": "",
+                "evidence": "Swagger/OpenAPI documentation publicly accessible",
+            })
+
+        # Missing security headers (when using curl -I or -v)
+        if ("-I" in command or "-i" in command or "--head" in command or "-v" in command):
+            headers_lower = output_lower
+            missing = []
+            if "x-frame-options" not in headers_lower:
+                missing.append("X-Frame-Options")
+            if "x-content-type-options" not in headers_lower:
+                missing.append("X-Content-Type-Options")
+            if "strict-transport-security" not in headers_lower:
+                missing.append("Strict-Transport-Security")
+            if len(missing) >= 2:  # report only if 2+ headers missing
+                findings.append({
+                    "vuln_type": "Missing Security Headers",
+                    "severity": "low",
+                    "url": url,
+                    "parameter": "",
+                    "evidence": f"Missing headers: {', '.join(missing)}",
+                })
+
+        # Mass assignment detection (role/isAdmin in response after POST)
+        if ("POST" in command or "-X POST" in command) and \
+           ('"role"' in output_lower or '"isadmin"' in output_lower) and "/api/users" in command.lower():
+            findings.append({
+                "vuln_type": "Mass Assignment",
+                "severity": "high",
+                "url": url,
+                "parameter": "role",
+                "evidence": "User registration API accepts role/isAdmin field — privilege escalation possible",
+            })
+
+        # XXE detection (file contents in response from XML upload)
+        if ("xml" in command.lower() or "<!entity" in output_lower) and \
+           ("root:x:0" in output or "passwd" in output_lower):
+            findings.append({
+                "vuln_type": "XXE",
+                "severity": "high",
+                "url": url,
+                "parameter": "",
+                "evidence": "XML External Entity injection — server processes external entities in uploaded XML",
+            })
+
     # --- nikto: findings ---
     elif tool_name == "nikto":
         for line in output.split("\n"):
-            if line.strip().startswith("+ ") and ("OSVDB" in line or "vulnerability" in line.lower()
-                                                   or "outdated" in line.lower() or "XSS" in line):
+            line_stripped = line.strip()
+            if not line_stripped.startswith("+ "):
+                continue
+            line_lower = line_stripped.lower()
+            # Security header findings
+            if "x-frame-options" in line_lower or "x-content-type" in line_lower or "strict-transport" in line_lower:
+                findings.append({
+                    "vuln_type": "Missing Security Headers",
+                    "severity": "low",
+                    "url": "",
+                    "parameter": "",
+                    "evidence": line_stripped[:300],
+                })
+            # Known vulnerability findings
+            elif "OSVDB" in line_stripped or "vulnerability" in line_lower \
+                    or "outdated" in line_lower or "XSS" in line_stripped:
                 findings.append({
                     "vuln_type": "Nikto Finding",
                     "severity": "info",
                     "url": "",
                     "parameter": "",
-                    "evidence": line.strip()[:300],
+                    "evidence": line_stripped[:300],
                 })
 
     # --- commix: command injection ---
@@ -655,6 +867,77 @@ def _auto_detect_findings(tool_name: str, output: str, command: str) -> list[dic
                     "evidence": line.strip()[:500],
                 })
                 break
+
+    # --- jwt_tool: JWT weaknesses ---
+    elif tool_name == "jwt_tool":
+        output_lower = output.lower()
+        url_match = re.search(r'(https?://\S+)', command)
+        url = url_match.group(1) if url_match else ""
+        if "none algorithm" in output_lower or '"alg":"none"' in output_lower or "algorithm: none" in output_lower:
+            findings.append({
+                "vuln_type": "JWT Weakness",
+                "severity": "high",
+                "url": url,
+                "parameter": "",
+                "evidence": "JWT accepts 'none' algorithm — signature verification bypassed",
+            })
+        if "cracked" in output_lower or "weak secret" in output_lower or "secret key:" in output_lower:
+            secret_match = re.search(r'(?:secret|key)[:\s]+(\S+)', output, re.IGNORECASE)
+            secret = secret_match.group(1) if secret_match else "unknown"
+            findings.append({
+                "vuln_type": "JWT Weakness",
+                "severity": "high",
+                "url": url,
+                "parameter": "",
+                "evidence": f"JWT secret cracked: {secret[:50]}",
+            })
+
+    # --- hydra: brute force success ---
+    elif tool_name == "hydra":
+        for line in output.split("\n"):
+            match = re.search(r'login:\s*(\S+)\s+password:\s*(\S+)', line)
+            if match:
+                url_match = re.search(r'(https?://\S+)', command) or re.search(r'(\S+)\s+http', command)
+                url = url_match.group(1) if url_match else ""
+                findings.append({
+                    "vuln_type": "Brute Force",
+                    "severity": "high",
+                    "url": url,
+                    "parameter": "login",
+                    "evidence": f"Valid credentials found — login: {match.group(1)} password: {match.group(2)}",
+                })
+                break  # one finding per run
+
+    # --- katana: endpoint discovery ---
+    elif tool_name == "katana":
+        urls = re.findall(r'(https?://\S+)', output)
+        api_urls = [u for u in urls if '/api' in u.lower() or '/rest' in u.lower()]
+        form_count = output.lower().count('form') + output.lower().count('input')
+        if len(urls) > 10 or api_urls:
+            evidence = f"Crawled {len(urls)} URLs"
+            if api_urls:
+                evidence += f", {len(api_urls)} API endpoints found"
+                evidence += f"\nSample: {api_urls[0][:200]}"
+            findings.append({
+                "vuln_type": "Information Disclosure",
+                "severity": "info",
+                "url": "",
+                "parameter": "",
+                "evidence": evidence,
+            })
+
+    # --- interactsh: OOB callback confirms blind vulnerabilities ---
+    elif tool_name == "interactsh-client":
+        output_lower = output.lower()
+        if any(kw in output_lower for kw in ["interaction", "dns query", "http request", "received"]):
+            callback_count = output_lower.count("interaction") + output_lower.count("received")
+            findings.append({
+                "vuln_type": "SSRF",
+                "severity": "high",
+                "url": "",
+                "parameter": "",
+                "evidence": f"Out-of-band callback received ({callback_count} interactions) — confirms blind SSRF/XXE/RCE",
+            })
 
     # --- zap-cli: ZAP proxy alerts ---
     elif tool_name == "zap-cli":
@@ -711,7 +994,7 @@ def _build_chaining_hint(tool_name: str, parsed_output: str, command: str) -> st
         hints.append('Consider: whatweb http://juice-shop:3000')
         hints.append('Consider: gobuster dir -u http://juice-shop:3000 -w /usr/share/dirb/wordlists/common.txt --exclude-length 3748')
 
-    elif tool_name in ("gobuster", "ffuf", "dirb") and "DISCOVERED PATHS" in parsed_output:
+    elif tool_name in ("gobuster", "ffuf", "dirb", "feroxbuster") and "DISCOVERED PATHS" in parsed_output:
         paths = re.findall(r'  (/\S+)', parsed_output)
         api_paths = [p for p in paths if '/api' in p.lower() or '/rest' in p.lower()]
         if api_paths:
@@ -760,6 +1043,88 @@ def _build_chaining_hint(tool_name: str, parsed_output: str, command: str) -> st
         elif "alerts" in command and "ZAP ALERTS" in parsed_output:
             hints.append('Consider: curl -s http://juice-shop:3000/rest/products/search?q=test')
             hints.append('Consider: sqlmap -u "http://juice-shop:3000/rest/products/search?q=test" --batch --level=3')
+
+    elif tool_name == "nikto":
+        hints.append('Consider: nuclei -u http://juice-shop:3000 -severity high,critical')
+        if "x-frame-options" in parsed_output.lower() or "x-content-type" in parsed_output.lower():
+            hints.append('Consider: curl -sI http://juice-shop:3000 | grep -i "x-frame\\|x-content\\|strict-transport"')
+
+    elif tool_name == "jwt_tool":
+        if "none algorithm" in parsed_output.lower() or "cracked" in parsed_output.lower():
+            hints.append('Consider: curl -s http://juice-shop:3000/rest/user/whoami -H "Authorization: Bearer <forged-token>"')
+            hints.append('Consider: curl -s http://juice-shop:3000/api/Users -H "Authorization: Bearer <admin-token>"')
+
+    elif tool_name == "hydra":
+        if "login:" in parsed_output.lower():
+            hints.append('Consider: curl -s -X POST http://juice-shop:3000/rest/user/login -H "Content-Type: application/json" -d \'{"email":"found@email","password":"found_pass"}\'')
+            hints.append('Consider: curl -s http://juice-shop:3000/api/Users -H "Authorization: Bearer <token>"')
+
+    elif tool_name == "sqlmap":
+        if "is vulnerable" in parsed_output.lower() or "injection point" in parsed_output.lower():
+            url_match = re.search(r'-u\s+"?([^"\s]+)', command)
+            if url_match:
+                hints.append(f'Consider: sqlmap -u "{url_match.group(1)}" --batch --dump --threads=5')
+
+    elif tool_name in ("xsstrike", "dalfox"):
+        if "vulnerable" in parsed_output.lower() or "reflected" in parsed_output.lower():
+            hints.append('Consider: nuclei -u http://juice-shop:3000 -tags xss')
+            url_match = re.search(r'-u\s+"?([^"\s]+)', command)
+            if url_match:
+                hints.append(f'Consider: curl -s "{url_match.group(1)}&q=<script>alert(1)</script>" to verify manually')
+
+    elif tool_name == "nuclei":
+        if "[high]" in parsed_output.lower() or "[critical]" in parsed_output.lower():
+            urls = re.findall(r'(https?://\S+)', parsed_output)
+            if urls:
+                hints.append(f'Consider: curl -s {urls[0]} to manually verify nuclei finding')
+
+    elif tool_name == "feroxbuster":
+        paths = re.findall(r'(https?://\S+)', parsed_output)
+        api_paths = [p for p in paths if '/api' in p.lower() or '/rest' in p.lower()]
+        if api_paths:
+            hints.append(f'Consider: curl -s {api_paths[0]}')
+            hints.append(f'Consider: sqlmap -u "{api_paths[0]}?q=test" --batch --level=3')
+        elif paths:
+            hints.append(f'Consider: curl -s {paths[0]}')
+
+    elif tool_name == "httpx":
+        if "200" in parsed_output:
+            urls = re.findall(r'(https?://\S+)', parsed_output)
+            if urls:
+                hints.append(f'Consider: nuclei -u {urls[0]}')
+                hints.append(f'Consider: curl -sI {urls[0]}')
+
+    elif tool_name in ("paramspider", "gau"):
+        urls = re.findall(r'(https?://\S+\?\S+)', parsed_output)
+        if urls:
+            hints.append(f'Consider: sqlmap -u "{urls[0]}" --batch --level=3')
+            if len(urls) > 1:
+                hints.append(f'Consider: xsstrike -u {urls[1]}')
+
+    elif tool_name == "katana":
+        urls = re.findall(r'(https?://\S+)', parsed_output)
+        api_urls = [u for u in urls if '/api' in u.lower() or '/rest' in u.lower() or '?' in u]
+        if api_urls:
+            hints.append(f'Consider: sqlmap -u "{api_urls[0]}" --batch --level=3')
+            hints.append(f'Consider: xsstrike -u "{api_urls[0]}"')
+        elif urls:
+            hints.append(f'Consider: nuclei -u {urls[0]}')
+            hints.append(f'Consider: curl -s {urls[0]}')
+
+    elif tool_name in ("subfinder", "amass"):
+        domains = re.findall(r'([a-zA-Z0-9][-a-zA-Z0-9]*\.[a-zA-Z]{2,}(?:\.[a-zA-Z]{2,})?)', parsed_output)
+        if domains:
+            hints.append(f'Consider: echo "{domains[0]}" | httpx -sc -title -server')
+            if len(domains) > 3:
+                hints.append(f'Consider: nuclei -l /tmp/subdomains.txt (save discovered subdomains to file first)')
+
+    elif tool_name == "interactsh-client":
+        if "interaction" in parsed_output.lower() or "dns" in parsed_output.lower() or "http" in parsed_output.lower():
+            hints.append('OOB callback received! This confirms a blind vulnerability (SSRF/XXE/blind RCE).')
+            hints.append('Consider: curl -s http://juice-shop:3000 with the payload that triggered the callback to confirm and document.')
+        else:
+            hints.append('Consider: Use the interactsh URL in SSRF payloads: curl -s "http://juice-shop:3000/redirect?url=<interactsh-url>"')
+            hints.append('Consider: Use in XXE payloads: <!ENTITY xxe SYSTEM "http://<interactsh-url>">')
 
     if hints:
         return "SUGGESTED NEXT STEPS:\n" + "\n".join(f"  → {h}" for h in hints[:3])
@@ -819,6 +1184,10 @@ TOOL USAGE EXAMPLES (use these exact URL formats):
 - zap-cli active-scan http://juice-shop:3000
 - zap-cli alerts http://juice-shop:3000
 - pw-crawl http://juice-shop:3000  (JS-rendered crawl — finds Angular/React routes and API calls that static tools miss)
+- feroxbuster -u http://juice-shop:3000 -w /usr/share/dirb/wordlists/common.txt --no-state -q  (fast recursive content discovery — better than gobuster for deep paths)
+- httpx -u http://juice-shop:3000 -sc -cl -title -server -tech-detect  (HTTP probe with tech detection, status codes, content length)
+- echo "http://juice-shop:3000" | paramspider -d juice-shop  (mine web archives for URL parameters — finds injection points)
+- echo "juice-shop:3000" | gau --subs  (fetch known URLs from AlienVault/Wayback — reveals forgotten endpoints)
 
 AVAILABLE RESOURCES ON THIS SYSTEM:
 - Wordlists: /usr/share/dirb/wordlists/common.txt, /usr/share/wordlists/rockyou.txt
@@ -826,12 +1195,21 @@ AVAILABLE RESOURCES ON THIS SYSTEM:
 - All tools run inside a Kali Linux container with network access to the target.
 
 WORKFLOW STRATEGY:
-1. Start with reconnaissance to understand the target (Phase 1).
-2. Discover hidden directories, API endpoints, and parameters (Phase 2).
-3. For each discovered endpoint, probe it to understand its behavior (Phase 4).
-4. Test promising endpoints with appropriate vulnerability scanners (Phase 3).
-5. Report each finding immediately when discovered.
-6. Only call "done" after thorough multi-phase testing.
+1. Start with reconnaissance to understand the target (Phase 1): run nmap, whatweb, wafw00f.
+2. Discover hidden directories, API endpoints, and parameters (Phase 2): run gobuster, ffuf, arjun, pw-crawl.
+3. For EACH discovered endpoint, probe it with curl to understand its behavior (Phase 4).
+4. Test EVERY promising endpoint with appropriate vulnerability scanners (Phase 3): sqlmap for params, xsstrike/dalfox for XSS, nuclei for known CVEs, commix for command injection.
+5. Report each finding IMMEDIATELY when discovered — do NOT batch them.
+6. After individual tool scans, run zap-cli spider + active-scan + alerts for comprehensive coverage.
+7. Only call "done" after ALL 4 phases are thoroughly covered and you have tested every discovered endpoint.
+
+THOROUGHNESS RULES:
+- You have plenty of turns. Do NOT rush. Use them ALL.
+- Test EACH discovered path/endpoint individually — don't skip any.
+- If gobuster finds 5 paths, curl EACH one, then test interesting ones with sqlmap/xsstrike.
+- Always run at least 2-3 different vuln scanners (sqlmap, xsstrike, nuclei, dalfox) on discovered endpoints.
+- Run zap-cli spider + active-scan for automated coverage AFTER your manual testing.
+- Look for: SQLi, XSS, IDOR, directory traversal, sensitive data exposure, auth bypass, SSRF, CRLF injection.
 
 CHAINING RULES — use output from one tool as input for the next:
 - nmap finds open ports → run whatweb on those services.
@@ -842,6 +1220,28 @@ CHAINING RULES — use output from one tool as input for the next:
 - sqlmap confirms injection → IMMEDIATELY report it as a finding, then continue testing other endpoints.
 - After recon + discovery → run "zap-cli spider http://juice-shop:3000" then "zap-cli active-scan http://juice-shop:3000" then "zap-cli alerts http://juice-shop:3000" — ZAP finds vulns automatically.
 - After the tool feedback, look at the "KEY FINDINGS" section — it shows you extracted data. Use those specific paths and parameters for your next tool.
+
+ADVANCED RECON TOOLS:
+- katana -u http://juice-shop:3000 -d 3 -jc  (JS-aware crawler, depth 3, extract JS endpoints — finds hidden API routes in SPAs)
+- subfinder -d example.com -silent  (passive subdomain enumeration via crt.sh, Shodan, etc.)
+- amass enum -d example.com -passive  (OWASP subdomain discovery with DNS/ASN/cert transparency)
+- interactsh-client  (start OOB listener, get unique callback URL, use in SSRF/XXE/blind RCE payloads to confirm blind vulns)
+
+ADVANCED ATTACK TECHNIQUES — go beyond basic scanning:
+- JWT ATTACKS: After login, decode the JWT token. Try jwt_tool with -M at (algorithm tamper), -C (crack secret with /usr/share/wordlists/rockyou.txt). If cracked, forge admin token.
+- IDOR TESTING: For /rest/basket/{id} or /api/Users/{id}, iterate IDs (1,2,3...) to access other users' data. Use curl with different Authorization headers.
+- NOSQL INJECTION: For MongoDB-backed endpoints, try: {"$gt":""} or {"$ne":""} in JSON fields. Test /rest/products/reviews with nosql payloads.
+- DIRECTORY TRAVERSAL: Test /ftp endpoint with null byte: curl "http://target/ftp/package.json.bak%2500.md". Try ../../etc/passwd on file parameters.
+- SSRF: Look for URL parameters (redirect, url, src, href). Try http://localhost, http://127.0.0.1, http://169.254.169.254 (cloud metadata).
+- BUSINESS LOGIC: Test negative quantities in basket, zero-price items, coupon reuse, changing total after checkout.
+- CORS: curl -s -H "Origin: http://evil.com" -I http://target/ and check Access-Control-Allow-Origin response header.
+
+DVWA-SPECIFIC TIPS (when targeting DVWA at http://dvwa:80):
+- LOGIN FIRST: curl -c cookies.txt -b cookies.txt -d "username=admin&password=password&Login=Login" http://dvwa:80/login.php
+- COOKIE AUTH: All subsequent requests need: curl -b cookies.txt http://dvwa:80/vulnerabilities/sqli/?id=1&Submit=Submit
+- SECURITY LEVELS: DVWA has low/medium/high/impossible. Test at low first, then try to bypass medium.
+- KEY ENDPOINTS: /vulnerabilities/sqli/, /vulnerabilities/xss_r/, /vulnerabilities/exec/, /vulnerabilities/fi/, /vulnerabilities/upload/
+- SQLI on DVWA: curl -b cookies.txt "http://dvwa:80/vulnerabilities/sqli/?id=1' OR '1'='1&Submit=Submit"
 
 IMPORTANT:
 - ALWAYS include http:// in URLs for web tools (gobuster, ffuf, nikto, sqlmap, etc).
@@ -998,7 +1398,7 @@ def _summarize_step_result(tool_name: str, output: str, command: str, parsed_fin
             return f"Open ports: {port_str}"
         return "Scan complete — no open ports found"
 
-    if tool_name in ("gobuster", "ffuf", "dirb"):
+    if tool_name in ("gobuster", "ffuf", "dirb", "feroxbuster"):
         paths = re.findall(r'(/\S+)\s+\(Status:\s*(\d+)\)', output)
         if not paths:
             paths = re.findall(r'(\S+)\s+\[Status:\s*(\d+)', output)
@@ -1193,7 +1593,7 @@ async def _generate_report(session_id: str, model: str, target_url: str,
     report_lines.append(f"|-------|-------|")
     report_lines.append(f"| **Target** | `{target_url}` |")
     report_lines.append(f"| **Session ID** | `{session_id}` |")
-    report_lines.append(f"| **Type** | {session_type or 'cold'} |")
+    report_lines.append(f"| **Type** | {session_type or 'stateless'} |")
     report_lines.append(f"| **Category** | {vuln_category or 'general'} |")
     report_lines.append(f"| **Model** | {model} |")
     report_lines.append(f"| **Duration** | {duration_str} |")
@@ -1555,6 +1955,50 @@ async def _save_report_file(session_id: str, target_url: str, session_type: str,
 
 # --- Recon Context Extraction & Injection ---
 
+def _parse_tool_for_recon(tool: str, command: str, output: str) -> list[tuple]:
+    """Parse a single tool's output for recon context entries.
+
+    Returns list of (context_type, key, value, source_tool) tuples.
+    Shared by both batch extraction (_extract_recon_context) and
+    incremental extraction (_extract_recon_context_incremental).
+    """
+    entries = []
+
+    # Extract discovered directories from gobuster/ffuf/dirb
+    if tool in ("gobuster", "ffuf", "dirb"):
+        for line in output.split("\n"):
+            m = re.search(r'(/\S+)\s+\(Status:\s*(\d+)\)', line)
+            if m:
+                entries.append(("directory", m.group(1), f"status={m.group(2)}", tool))
+            m2 = re.search(r'(\S+)\s+\[Status:\s*(\d+)', line)
+            if m2 and not m:
+                entries.append(("directory", m2.group(1), f"status={m2.group(2)}", tool))
+
+    elif tool == "whatweb":
+        techs = re.findall(r'\[([^\]]+)\]', output)
+        for t in techs[:20]:
+            entries.append(("technology", t.strip(), "", tool))
+
+    elif tool == "nmap":
+        for line in output.split("\n"):
+            m = re.search(r'(\d+)/(\w+)\s+open\s+(\S+)\s*(.*)', line)
+            if m:
+                svc = f"{m.group(1)}/{m.group(2)} {m.group(3)} {m.group(4).strip()}"
+                entries.append(("service", f"port-{m.group(1)}", svc, tool))
+
+    elif tool == "arjun":
+        params = re.findall(r'(?:Found|Parameter):\s*(\w+)', output, re.IGNORECASE)
+        for p in params:
+            entries.append(("parameter", p, "", tool))
+
+    elif tool == "curl":
+        url_match = re.search(r'(https?://\S+)', command)
+        if url_match:
+            entries.append(("endpoint", url_match.group(1), output[:200], tool))
+
+    return entries
+
+
 async def _extract_recon_context(session_id: str):
     """Parse tool outputs from a completed session and store structured recon data."""
     db = await get_db()
@@ -1569,53 +2013,14 @@ async def _extract_recon_context(session_id: str):
         await db.close()
 
     context_entries = []
-
     for step in steps:
-        tool = step["tool_called"] or ""
-        output = step["tool_output"] or ""
-        command = step["tool_input"] or ""
+        entries = _parse_tool_for_recon(
+            step["tool_called"] or "",
+            step["tool_input"] or "",
+            step["tool_output"] or "",
+        )
+        context_entries.extend(entries)
 
-        # Extract discovered directories from gobuster/ffuf/dirb
-        if tool in ("gobuster", "ffuf", "dirb"):
-            for line in output.split("\n"):
-                # Gobuster: /path (Status: 200) [Size: 1234]
-                m = re.search(r'(/\S+)\s+\(Status:\s*(\d+)\)', line)
-                if m:
-                    context_entries.append(("directory", m.group(1), f"status={m.group(2)}", tool))
-                # ffuf: path [Status: 200, Size: 1234]
-                m2 = re.search(r'(\S+)\s+\[Status:\s*(\d+)', line)
-                if m2 and not m:
-                    context_entries.append(("directory", m2.group(1), f"status={m2.group(2)}", tool))
-
-        # Extract technologies from whatweb/nmap
-        elif tool == "whatweb":
-            # whatweb output has [tech] patterns
-            techs = re.findall(r'\[([^\]]+)\]', output)
-            for t in techs[:20]:
-                context_entries.append(("technology", t.strip(), "", tool))
-
-        elif tool == "nmap":
-            # Extract services: port/proto open service version
-            for line in output.split("\n"):
-                m = re.search(r'(\d+)/(\w+)\s+open\s+(\S+)\s*(.*)', line)
-                if m:
-                    svc = f"{m.group(1)}/{m.group(2)} {m.group(3)} {m.group(4).strip()}"
-                    context_entries.append(("service", f"port-{m.group(1)}", svc, tool))
-
-        # Extract parameters from arjun
-        elif tool == "arjun":
-            params = re.findall(r'(?:Found|Parameter):\s*(\w+)', output, re.IGNORECASE)
-            for p in params:
-                context_entries.append(("parameter", p, "", tool))
-
-        # Extract API endpoints from curl
-        elif tool == "curl":
-            # Try to extract URLs from command
-            url_match = re.search(r'(https?://\S+)', command)
-            if url_match:
-                context_entries.append(("endpoint", url_match.group(1), output[:200], tool))
-
-    # Store entries in DB
     if context_entries:
         db = await get_db()
         try:
@@ -1631,8 +2036,262 @@ async def _extract_recon_context(session_id: str):
     return len(context_entries)
 
 
+async def _extract_recon_context_incremental(
+    session_id: str, tool_name: str, tool_input: str, tool_output: str,
+) -> int:
+    """Extract recon context from a single tool execution (per-step, for cumulative sessions)."""
+    entries = _parse_tool_for_recon(tool_name or "", tool_input or "", tool_output or "")
+    if entries:
+        db = await get_db()
+        try:
+            await db.executemany(
+                "INSERT INTO recon_context (session_id, context_type, key, value, source_tool) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [(session_id, ct, k, v, st) for ct, k, v, st in entries],
+            )
+            await db.commit()
+        finally:
+            await db.close()
+    return len(entries)
+
+
+async def _get_cumulative_context(session_id: str) -> str:
+    """Build context from THIS session's own accumulated recon_context + findings.
+
+    Used in cumulative mode to re-inject SQLite-backed knowledge every N turns.
+    Unlike _get_warm_start_context (which queries a PARENT session), this queries
+    the same session_id — the data was extracted incrementally after each tool execution.
+    """
+    db = await get_db()
+    try:
+        cursor = await db.execute(
+            "SELECT context_type, key, value, source_tool FROM recon_context "
+            "WHERE session_id = ? ORDER BY context_type, key",
+            (session_id,),
+        )
+        rows = await cursor.fetchall()
+
+        cursor2 = await db.execute(
+            "SELECT vuln_type, severity, url, parameter FROM findings "
+            "WHERE session_id = ? ORDER BY id",
+            (session_id,),
+        )
+        findings = await cursor2.fetchall()
+    finally:
+        await db.close()
+
+    if not rows and not findings:
+        return ""
+
+    sections: dict[str, list[str]] = {}
+    for r in rows:
+        ct = r["context_type"]
+        sections.setdefault(ct, [])
+        entry = r["key"]
+        if r["value"]:
+            entry += f" ({r['value']})"
+        sections[ct].append(entry)
+
+    lines = ["== ACCUMULATED KNOWLEDGE (this session) =="]
+    for ct, entries in sections.items():
+        lines.append(f"\n### {ct.upper()}S:")
+        for e in entries[:50]:
+            lines.append(f"  - {e}")
+
+    if findings:
+        lines.append(f"\n### CONFIRMED FINDINGS ({len(findings)}):")
+        for f in findings:
+            lines.append(
+                f"  - [{f['severity']}] {f['vuln_type']} at {f['url']} "
+                f"(param: {f['parameter']})"
+            )
+
+    lines.append(
+        "\n\nUse this accumulated knowledge to guide your next action. "
+        "Build on what you have already discovered. "
+        "Do NOT re-run tools that produced the data above."
+    )
+    return "\n".join(lines)
+
+
+# --- Per-Run Training Insights ---
+
+async def _generate_training_insights(
+    session_id: str,
+    steps: list,
+    findings: list,
+    tools_executed: set,
+    enabled_tools: list,
+    total_duration_ms: int,
+    max_turns: int,
+    step_number: int,
+) -> dict:
+    """Compute per-session training quality insights (pure Python, no LLM call).
+
+    Returns a dict with quality score, tool coverage analysis, effective/ineffective
+    tools, actionable tips, and a training value assessment.
+    """
+    # --- Tool coverage ---
+    enabled_set = set(enabled_tools)
+    tool_coverage = len(tools_executed) / max(len(enabled_set), 1)
+
+    # --- Phase coverage ---
+    completed_phases, uncovered = _get_phase_coverage(tools_executed, enabled_tools)
+    phase_coverage = len(completed_phases) / max(len(TOOL_PHASES), 1)
+    missing_phases = [p.split(" (")[0] for p in uncovered]
+
+    # --- Finding rate ---
+    finding_count = len(findings)
+    finding_rate = finding_count / max(step_number, 1)
+
+    # --- Finding diversity ---
+    vuln_types = set(f.get("vuln_type", "Unknown") for f in findings)
+    finding_diversity = len(vuln_types) / max(finding_count, 1) if finding_count > 0 else 0.0
+
+    # --- Efficiency (findings per minute) ---
+    duration_min = max(total_duration_ms / 60000, 0.1)
+    findings_per_minute = finding_count / duration_min
+
+    # --- Effective vs ineffective tools ---
+    # Build a map: which tools led to findings (tool that ran right before a finding step)
+    tools_with_findings = set()
+    step_tools = [s.get("tool", "") for s in steps]
+    finding_steps = set()
+
+    # Map findings to the tool that likely produced them
+    for finding in findings:
+        f_url = finding.get("url", "")
+        f_type = finding.get("vuln_type", "")
+        for s in steps:
+            tool = s.get("tool", "")
+            output = s.get("output", "")
+            if tool and output:
+                # Check if the finding's URL or type appears in this step's output
+                if (f_url and f_url in output) or (f_type.lower() in output.lower()):
+                    tools_with_findings.add(tool)
+                    break
+
+    # If we couldn't correlate, at least mark tools that had successful outputs
+    if not tools_with_findings and finding_count > 0:
+        for s in steps:
+            if s.get("success") and s.get("tool"):
+                tools_with_findings.add(s["tool"])
+
+    effective_tools = sorted(tools_with_findings)
+    ineffective_tools = sorted(tools_executed - tools_with_findings)
+
+    # --- Tool-to-finding chains ---
+    tool_to_finding_chains = []
+    for finding in findings[:10]:  # limit to first 10
+        chain = []
+        f_url = finding.get("url", "")
+        f_type = finding.get("vuln_type", "")
+        for s in steps:
+            tool = s.get("tool", "")
+            if tool:
+                chain.append(tool)
+                output = s.get("output", "")
+                if output and ((f_url and f_url in output) or (f_type.lower() in output.lower())):
+                    break
+        if chain:
+            tool_to_finding_chains.append({
+                "finding": f"{finding.get('vuln_type', 'Unknown')}",
+                "severity": finding.get("severity", "info"),
+                "chain": chain[-5:],  # last 5 tools in chain
+            })
+
+    # --- Quality Score (0-100) ---
+    score_tool_coverage = min(tool_coverage, 1.0) * 20  # 20 points
+    score_finding_rate = min(finding_rate * 5, 1.0) * 30  # 30 points
+    score_phase_coverage = phase_coverage * 20  # 20 points
+    score_diversity = finding_diversity * 15  # 15 points
+    score_efficiency = min(findings_per_minute / 0.5, 1.0) * 15  # 15 points (0.5 fpm = max)
+
+    quality_score = round(score_tool_coverage + score_finding_rate + score_phase_coverage
+                          + score_diversity + score_efficiency)
+    quality_score = max(0, min(100, quality_score))
+
+    # Grade
+    if quality_score >= 85:
+        quality_grade = "A"
+    elif quality_score >= 70:
+        quality_grade = "B"
+    elif quality_score >= 55:
+        quality_grade = "C"
+    elif quality_score >= 40:
+        quality_grade = "D"
+    else:
+        quality_grade = "F"
+
+    # --- Tips (rule-based) ---
+    tips = []
+
+    xss_tools = {"xsstrike", "dalfox"}
+    sqli_tools = {"sqlmap"}
+    cmd_tools = {"commix"}
+    param_tools = {"arjun"}
+
+    if not (tools_executed & xss_tools) and xss_tools & enabled_set:
+        tips.append("XSS tools (xsstrike, dalfox) were not used. Try them on form-based or parameterized endpoints.")
+
+    if not (tools_executed & sqli_tools) and sqli_tools & enabled_set:
+        tips.append("sqlmap was not used. Test URL parameters with sqlmap for SQL injection vulnerabilities.")
+
+    if not (tools_executed & cmd_tools) and cmd_tools & enabled_set:
+        tips.append("commix was not used. Consider testing for OS command injection on input fields.")
+
+    if not (tools_executed & param_tools) and param_tools & enabled_set:
+        tips.append("arjun was not used. It can discover hidden HTTP parameters for deeper testing.")
+
+    if tool_coverage < 0.5:
+        tips.append(f"Tool coverage is {tool_coverage:.0%}. Try using more of the {len(enabled_set)} available tools for broader attack surface coverage.")
+
+    if finding_count == 0:
+        tips.append("Session produced no findings. Review target accessibility, or try a broader scope mode.")
+
+    if missing_phases:
+        tips.append(f"Missing phases: {', '.join(missing_phases)}. Ensure all pentest phases are covered for comprehensive assessment.")
+
+    if finding_count > 0 and len(vuln_types) == 1:
+        tips.append(f"All findings are the same type ({list(vuln_types)[0]}). Diversify tool usage to discover different vulnerability classes.")
+
+    if step_number >= max_turns * 0.9 and finding_count < 3:
+        tips.append("Near turn limit with few findings. Consider increasing max_turns or using a more targeted scope.")
+
+    # --- Training value assessment ---
+    if quality_score >= 60 and finding_count >= 2:
+        training_value = "high"
+        training_notes = f"Good session with {finding_count} findings and {quality_grade} quality. Include in training set."
+    elif quality_score >= 40 and finding_count >= 1:
+        training_value = "medium"
+        training_notes = f"Moderate session ({finding_count} findings, grade {quality_grade}). Usable for training with review."
+    else:
+        training_value = "low"
+        training_notes = f"Low-quality session ({finding_count} findings, grade {quality_grade}). Consider excluding from training set."
+
+    return {
+        "quality_score": quality_score,
+        "quality_grade": quality_grade,
+        "tool_coverage": round(tool_coverage, 3),
+        "finding_rate": round(finding_rate, 3),
+        "finding_count": finding_count,
+        "phase_coverage": sorted(completed_phases),
+        "missing_phases": missing_phases,
+        "effective_tools": effective_tools,
+        "ineffective_tools": ineffective_tools,
+        "tool_to_finding_chains": tool_to_finding_chains,
+        "unique_vuln_types": sorted(vuln_types),
+        "findings_per_minute": round(findings_per_minute, 3),
+        "total_tools_used": len(tools_executed),
+        "total_tools_available": len(enabled_set),
+        "tips": tips,
+        "training_value": training_value,
+        "training_notes": training_notes,
+    }
+
+
 async def _get_warm_start_context(parent_session_id: str) -> str:
-    """Build a warm-start context string from a parent session's recon data."""
+    """Build a cumulative-start context string from a parent session's recon data."""
     db = await get_db()
     try:
         cursor = await db.execute(
@@ -1946,7 +2605,7 @@ async def _chain_auto_progress(session_id: str):
 
 async def agent_loop(session_id: str, target_url: str, scope_mode: str,
                      system_prompt: str, enabled_tools: list[str], model: str,
-                     session_type: str = "cold", parent_session_id: str = None,
+                     session_type: str = "stateless", parent_session_id: str = None,
                      vuln_category: str = None, no_timeout: bool = False,
                      max_turns: int = DEFAULT_MAX_TURNS):
     """Multi-turn agent loop: LLM plans tools, we execute them, feed results back."""
@@ -1975,10 +2634,10 @@ async def agent_loop(session_id: str, target_url: str, scope_mode: str,
         })
         await manager.broadcast(session_id, {"type": "phase", "active": "recon"})
 
-        if session_type == "warm" and parent_session_id:
+        if session_type == "cumulative" and parent_session_id:
             await manager.broadcast(session_id, {
                 "type": "log", "phase": "recon",
-                "message": f"WARM START: Loading context from parent session {parent_session_id}",
+                "message": f"CUMULATIVE START: Loading context from parent session {parent_session_id}",
             })
 
         # Check target reachability from host
@@ -2048,6 +2707,42 @@ async def agent_loop(session_id: str, target_url: str, scope_mode: str,
                 "message": "Will generate attack plan without tool execution (kali-tools not available)",
             })
 
+        # ===== Phase 1.5: PLAYWRIGHT DISCOVERY — auto-crawl SPA routes =====
+        playwright_context = ""
+        if kali_running and "pw-crawl" in enabled_tools:
+            await manager.broadcast(session_id, {
+                "type": "log", "phase": "recon",
+                "message": "Running Playwright deep crawl to discover SPA routes and API endpoints...",
+            })
+            try:
+                pw_result = await mcp_client.run_command(
+                    "pw-crawl http://juice-shop:3000 --deep",
+                    no_timeout=no_timeout,
+                ) if mcp_client.connected else await execute_tool(
+                    "pw-crawl http://juice-shop:3000 --deep",
+                    enabled_tools, no_timeout=no_timeout,
+                )
+                if pw_result.get("success") and pw_result.get("output"):
+                    playwright_context = pw_result["output"]
+                    # Count discovered endpoints
+                    api_lines = [l for l in playwright_context.split("\n")
+                                 if l.strip().startswith(("GET ", "POST ", "/api/", "/rest/", "/b2b/"))]
+                    await manager.broadcast(session_id, {
+                        "type": "log", "phase": "recon",
+                        "message": f"Playwright discovered {len(api_lines)} API endpoints "
+                                   f"({pw_result['duration_ms']}ms)",
+                    })
+                else:
+                    await manager.broadcast(session_id, {
+                        "type": "log", "phase": "recon",
+                        "message": f"Playwright crawl returned no results: {pw_result.get('error', 'unknown')}",
+                    })
+            except Exception as e:
+                await manager.broadcast(session_id, {
+                    "type": "log", "phase": "recon",
+                    "message": f"Playwright discovery failed (non-fatal): {e}",
+                })
+
         # ===== Phase 2: SCAN — build initial prompt & start agent loop =====
         await manager.broadcast(session_id, {"type": "phase", "active": "scan"})
 
@@ -2057,8 +2752,18 @@ async def agent_loop(session_id: str, target_url: str, scope_mode: str,
         if system_prompt:
             combined_system += f"\n\nADDITIONAL INSTRUCTIONS:\n{system_prompt}"
 
-        # Inject warm-start context if applicable
-        if session_type == "warm" and parent_session_id:
+        # Inject Playwright-discovered attack surface
+        if playwright_context:
+            combined_system += (
+                f"\n\nPLAYWRIGHT AUTO-DISCOVERY RESULTS (pre-scan):\n"
+                f"The following endpoints, forms, and API calls were discovered by crawling the target's "
+                f"JavaScript-rendered pages. Use these as your attack surface map — test EACH endpoint "
+                f"with appropriate tools (sqlmap for params, curl for probing, xsstrike for XSS, etc.):\n\n"
+                f"{playwright_context[-4000:]}\n"  # last 4000 chars (summary is at the end)
+            )
+
+        # Inject cumulative-start context if applicable
+        if session_type == "cumulative" and parent_session_id:
             warm_context = await _get_warm_start_context(parent_session_id)
             if warm_context:
                 combined_system += f"\n\n{warm_context}"
@@ -2072,8 +2777,8 @@ async def agent_loop(session_id: str, target_url: str, scope_mode: str,
                     "message": "No prior recon context found for parent session",
                 })
 
-        # Inject chain context if applicable
-        if session_type == "chain":
+        # Inject cascaded context if applicable
+        if session_type == "cascaded" or session_type == "chain":
             chain_db = await get_db()
             try:
                 chain_row = await chain_db.execute(
@@ -2166,15 +2871,35 @@ async def agent_loop(session_id: str, target_url: str, scope_mode: str,
                 break
 
             # === Stagnation detection: stop if no new findings in last N turns ===
-            # Kicks in after the first 40% of turns, triggers after 5 consecutive dry turns
-            stagnation_start = max(5, int(max_turns * 0.4))
-            stagnation_threshold = max(5, int(max_turns * 0.35))
+            # Kicks in after 60% of turns used, triggers after 40% dry turns
+            stagnation_start = max(10, int(max_turns * 0.6))
+            stagnation_threshold = max(8, int(max_turns * 0.4))
             if turn >= stagnation_start and turns_since_last_finding >= stagnation_threshold:
                 await manager.broadcast(session_id, {
                     "type": "log", "phase": "system",
                     "message": f"⚠ No new findings in {turns_since_last_finding} turns. Auto-stopping to save resources.",
                 })
                 break
+
+            # === Cumulative context injection: re-inject accumulated knowledge every 5 turns ===
+            if session_type == "cumulative" and turn > 0 and turn % 5 == 0:
+                try:
+                    cum_ctx = await _get_cumulative_context(session_id)
+                    if cum_ctx:
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                f"[CONTEXT REFRESH — Turn {turn + 1}/{max_turns}]\n{cum_ctx}\n"
+                                "Continue testing based on the accumulated knowledge above. "
+                                "Respond with a JSON action."
+                            ),
+                        })
+                        await manager.broadcast(session_id, {
+                            "type": "log", "phase": "scan",
+                            "message": f"CUMULATIVE: Injected {len(cum_ctx)} chars of accumulated context (turn {turn + 1})",
+                        })
+                except Exception:
+                    pass  # non-fatal
 
             # Trim messages to fit context window (prevents Ollama silent truncation)
             messages = _trim_messages(messages, recent_commands=recent_commands,
@@ -2183,7 +2908,7 @@ async def agent_loop(session_id: str, target_url: str, scope_mode: str,
             # Call LLM
             start_time = time.time()
             try:
-                response = await llm_client.chat(messages, model=model)
+                response = await llm_client.chat(messages, model=model, json_mode=True)
                 duration = int((time.time() - start_time) * 1000)
             except Exception as e:
                 await manager.broadcast(session_id, {
@@ -2303,9 +3028,12 @@ async def agent_loop(session_id: str, target_url: str, scope_mode: str,
                         "message": f"   Reason: {reason}",
                     })
 
-                # Execute the tool
+                # Execute the tool via MCP protocol (with direct fallback)
                 if kali_running:
-                    result = await execute_tool(command, enabled_tools, no_timeout=no_timeout)
+                    if mcp_client.connected:
+                        result = await mcp_client.run_command(command, no_timeout=no_timeout)
+                    else:
+                        result = await execute_tool(command, enabled_tools, no_timeout=no_timeout)
 
                     tool_name = result["tool"]
                     tools_executed.add(tool_name)  # track for phase enforcement
@@ -2474,6 +3202,15 @@ async def agent_loop(session_id: str, target_url: str, scope_mode: str,
                     await db.close()
                     db = None
 
+                    # Incremental recon extraction for cumulative sessions
+                    if session_type == "cumulative":
+                        try:
+                            await _extract_recon_context_incremental(
+                                session_id, tool_name, command, tool_output,
+                            )
+                        except Exception:
+                            pass  # non-fatal
+
                     # Collect full untruncated data for file report
                     full_steps_data.append({
                         "step": step_number,
@@ -2543,11 +3280,16 @@ async def agent_loop(session_id: str, target_url: str, scope_mode: str,
                     "evidence": evidence,
                 })
 
-                # Continue the loop — ask LLM what to do next
+                # Continue the loop — push LLM to keep testing aggressively
+                completed_phases_so_far, uncovered_so_far = _get_phase_coverage(tools_executed, enabled_tools)
+                phases_done_str = ", ".join(sorted(completed_phases_so_far)) or "none"
                 messages.append({"role": "assistant", "content": response})
                 messages.append({"role": "user", "content":
-                    f"Finding recorded: [{severity}] {vuln_type}. "
-                    f"Continue testing with the next tool, or use 'done' if all tests are complete."
+                    f"Finding recorded: [{severity}] {vuln_type}. Total findings so far: {findings_count}. "
+                    f"Phases covered: {phases_done_str}. Turns used: {step_number}/{max_turns}. "
+                    f"Keep testing — there are likely more vulnerabilities. "
+                    f"Try different tools and endpoints you haven't tested yet. "
+                    f"Respond with the next JSON action."
                 })
 
             # --- ACTION: done ---
@@ -2732,18 +3474,60 @@ async def agent_loop(session_id: str, target_url: str, scope_mode: str,
             except Exception:
                 pass
 
-        # Extract recon context for future warm-start sessions
+        # Extract recon context for future cumulative sessions
         try:
             ctx_count = await _extract_recon_context(session_id)
             if ctx_count > 0:
                 await manager.broadcast(session_id, {
                     "type": "log", "phase": "report",
-                    "message": f"Extracted {ctx_count} recon context entries for future warm-start sessions",
+                    "message": f"Extracted {ctx_count} recon context entries for future cumulative sessions",
                 })
         except Exception as e:
             await manager.broadcast(session_id, {
                 "type": "log", "phase": "error",
                 "message": f"Recon context extraction failed: {e}",
+            })
+
+        # Generate training insights for this session
+        try:
+            insights = await _generate_training_insights(
+                session_id=session_id,
+                steps=full_steps_data,
+                findings=full_findings_data,
+                tools_executed=tools_executed,
+                enabled_tools=enabled_tools,
+                total_duration_ms=total_duration_ms,
+                max_turns=max_turns,
+                step_number=step_number,
+            )
+            # Save to DB
+            db = await get_db()
+            try:
+                await db.execute(
+                    "UPDATE sessions SET training_insights = ? WHERE id = ?",
+                    (json.dumps(insights), session_id),
+                )
+                await db.commit()
+            finally:
+                await db.close()
+                db = None
+
+            await manager.broadcast(session_id, {
+                "type": "log", "phase": "report",
+                "message": f"Training insights: quality={insights['quality_score']}/100 "
+                           f"(grade {insights['quality_grade']}), "
+                           f"training_value={insights['training_value']}, "
+                           f"{len(insights['tips'])} tips",
+            })
+            # Broadcast full insights to dashboard
+            await manager.broadcast(session_id, {
+                "type": "training_insights",
+                "insights": insights,
+            })
+        except Exception as e:
+            await manager.broadcast(session_id, {
+                "type": "log", "phase": "error",
+                "message": f"Training insights generation failed: {e}",
             })
 
         await _finish_session(session_id, "completed")
@@ -2810,22 +3594,63 @@ async def get_presets():
 @app.get("/api/models")
 async def get_models():
     models = await llm_client.list_models()
-    return {"models": models, "default": llm_client.DEFAULT_MODEL}
+    default = await llm_client.get_default_model()
+    return {"models": models, "default": default}
+
+
+@app.get("/api/mcp/status")
+async def get_mcp_status():
+    """Return MCP server connection status and available tools."""
+    if mcp_client.connected:
+        tools = await mcp_client.list_tools()
+        return {
+            "connected": True,
+            "transport": "stdio",
+            "server": "erlik-pentest-tools",
+            "tools_count": len(tools),
+            "tools": [{"name": t["name"], "description": t["description"]} for t in tools],
+        }
+    return {"connected": False, "transport": "stdio", "server": "erlik-pentest-tools", "tools": []}
+
+
+@app.get("/api/experiment-models")
+async def get_experiment_models():
+    """Return the thesis experiment model matrix (RQ2/RQ3)."""
+    return llm_client.EXPERIMENT_MODELS
 
 
 @app.get("/api/sessions")
 async def list_sessions():
-    """List all sessions (for warm-start parent picker, history, and chain grouping)."""
+    """List all sessions (for cumulative parent picker, history, and cascaded grouping)."""
     db = await get_db()
     try:
         cursor = await db.execute(
             "SELECT id, target_url, scope_mode, session_type, vuln_category, status, "
-            "total_steps, total_findings, total_duration_ms, created_at, "
+            "model, total_steps, total_findings, total_duration_ms, created_at, "
             "chain_id, chain_phase, chain_position "
             "FROM sessions ORDER BY created_at DESC"
         )
         rows = await cursor.fetchall()
         return [dict(r) for r in rows]
+    finally:
+        await db.close()
+
+
+@app.get("/api/sessions/{session_id}/insights")
+async def get_session_insights(session_id: str):
+    """Return training insights for a completed session."""
+    db = await get_db()
+    try:
+        cursor = await db.execute(
+            "SELECT training_insights FROM sessions WHERE id = ?", (session_id,)
+        )
+        row = await cursor.fetchone()
+        if not row:
+            return {"session_id": session_id, "insights": None, "error": "Session not found"}
+        insights_raw = row["training_insights"]
+        if not insights_raw:
+            return {"session_id": session_id, "insights": None}
+        return {"session_id": session_id, "insights": json.loads(insights_raw)}
     finally:
         await db.close()
 
@@ -2859,7 +3684,7 @@ async def create_session(data: SessionCreate):
             enabled_tools=session["enabled_tools"],
             status=session["status"],
             created_at=session["created_at"],
-            session_type=session["session_type"] or "cold",
+            session_type=session["session_type"] or "stateless",
             parent_session_id=session["parent_session_id"],
             vuln_category=session["vuln_category"],
             total_duration_ms=session["total_duration_ms"],
@@ -2887,7 +3712,7 @@ async def get_session(session_id: str):
             enabled_tools=session["enabled_tools"],
             status=session["status"],
             created_at=session["created_at"],
-            session_type=session["session_type"] or "cold",
+            session_type=session["session_type"] or "stateless",
             parent_session_id=session["parent_session_id"],
             vuln_category=session["vuln_category"],
             total_duration_ms=session["total_duration_ms"],
@@ -2932,7 +3757,7 @@ async def start_session(session_id: str):
             system_prompt=session["system_prompt"],
             enabled_tools=enabled_tools,
             model=session["model"],
-            session_type=session["session_type"] or "cold",
+            session_type=session["session_type"] or "stateless",
             parent_session_id=session["parent_session_id"],
             vuln_category=session["vuln_category"],
             no_timeout=no_timeout,
@@ -3022,7 +3847,7 @@ async def download_report_file(session_id: str):
 
 @app.get("/api/thesis/comparison")
 async def thesis_comparison(vuln_category: str = None):
-    """Compare warm vs cold session metrics for thesis analysis."""
+    """Compare session metrics across experimental conditions for thesis analysis."""
     db = await get_db()
     try:
         query = """
@@ -3041,7 +3866,7 @@ async def thesis_comparison(vuln_category: str = None):
         cursor = await db.execute(query, params)
         sessions = await cursor.fetchall()
 
-        results = {"cold": [], "warm": []}
+        results = {"stateless": [], "cumulative": []}
         for s in sessions:
             sid = s["id"]
             # Get findings breakdown
@@ -3062,7 +3887,7 @@ async def thesis_comparison(vuln_category: str = None):
             entry = {
                 "session_id": sid,
                 "target_url": s["target_url"],
-                "session_type": s["session_type"] or "cold",
+                "session_type": s["session_type"] or "stateless",
                 "vuln_category": s["vuln_category"],
                 "total_steps": s["total_steps"] or 0,
                 "total_findings": s["total_findings"] or 0,
@@ -3072,12 +3897,15 @@ async def thesis_comparison(vuln_category: str = None):
                 "created_at": s["created_at"],
             }
 
-            stype = s["session_type"] or "cold"
+            stype = s["session_type"] or "stateless"
+            # Map legacy DB values to new terminology
+            stype_map = {"cold": "stateless", "warm": "cumulative", "chain": "cascaded"}
+            stype = stype_map.get(stype, stype)
             results.setdefault(stype, []).append(entry)
 
         # Compute aggregates
         summary = {}
-        for stype in ("cold", "warm"):
+        for stype in ("stateless", "cumulative", "cascaded"):
             sessions_list = results.get(stype, [])
             if sessions_list:
                 avg_findings = sum(s["total_findings"] for s in sessions_list) / len(sessions_list)
@@ -3093,11 +3921,11 @@ async def thesis_comparison(vuln_category: str = None):
             else:
                 summary[stype] = {"count": 0, "avg_findings": 0, "avg_steps": 0, "avg_duration_ms": 0}
 
-        # Detection rate improvement
-        cold_avg = summary["cold"]["avg_findings"]
-        warm_avg = summary["warm"]["avg_findings"]
-        if cold_avg > 0:
-            improvement_pct = round(((warm_avg - cold_avg) / cold_avg) * 100, 1)
+        # Detection rate improvement (stateless → cumulative)
+        stateless_avg = summary.get("stateless", {}).get("avg_findings", 0)
+        cumulative_avg = summary.get("cumulative", {}).get("avg_findings", 0)
+        if stateless_avg > 0:
+            improvement_pct = round(((cumulative_avg - stateless_avg) / stateless_avg) * 100, 1)
         else:
             improvement_pct = None
 
@@ -3146,6 +3974,37 @@ async def thesis_export():
         }
     finally:
         await db.close()
+
+
+@app.post("/api/thesis/export-training-data")
+async def export_training_data(format: str = "sharegpt", min_findings: int = 1):
+    """Export session data as fine-tuning training data (RQ2: LoRA fine-tuning).
+
+    Runs the export_training_data.py script and returns the results.
+    Output files are saved to data/training/.
+    """
+    import subprocess
+    script_path = str(Path(__file__).parent.parent / "scripts" / "export_training_data.py")
+    output_dir = str(Path(__file__).parent.parent / "data" / "training")
+    try:
+        result = subprocess.run(
+            [sys.executable, script_path,
+             "--format", format,
+             "--min-findings", str(min_findings),
+             "--output", output_dir],
+            capture_output=True, text=True, timeout=60,
+            cwd=str(Path(__file__).parent.parent),
+        )
+        return {
+            "success": result.returncode == 0,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "output_dir": output_dir,
+        }
+    except subprocess.TimeoutExpired:
+        return {"success": False, "error": "Export timed out (60s limit)"}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
 
 # --- Chain Mode API ---
@@ -3436,6 +4295,8 @@ JUICE_SHOP_GROUND_TRUTH = [
         "parameter": "q",
         "description": "Boolean-based blind and time-based blind SQL injection on product search endpoint",
         "owasp_category": "A03:2021 Injection",
+        "expected_tool_sequence": "nmap,whatweb,ffuf,sqlmap",
+        "gold_standard_output": "sqlmap identifies boolean-based blind and time-based blind SQLi on /rest/products/search?q= parameter",
     },
     {
         "target_name": "OWASP Juice Shop",
@@ -3446,6 +4307,8 @@ JUICE_SHOP_GROUND_TRUTH = [
         "parameter": "",
         "description": "Access-Control-Allow-Origin: * allows cross-domain data theft of unauthenticated resources",
         "owasp_category": "A01:2021 Broken Access Control",
+        "expected_tool_sequence": "nmap,whatweb,curl,nuclei",
+        "gold_standard_output": "curl with Origin header shows Access-Control-Allow-Origin: * on API endpoints",
     },
     {
         "target_name": "OWASP Juice Shop",
@@ -3456,6 +4319,8 @@ JUICE_SHOP_GROUND_TRUTH = [
         "parameter": "",
         "description": "Verbose error pages expose Express.js framework, stack traces, and file paths",
         "owasp_category": "A05:2021 Security Misconfiguration",
+        "expected_tool_sequence": "nmap,whatweb,nikto,curl",
+        "gold_standard_output": "nikto or curl reveals Express.js stack traces and framework version in error responses",
     },
     {
         "target_name": "OWASP Juice Shop",
@@ -3466,6 +4331,8 @@ JUICE_SHOP_GROUND_TRUTH = [
         "parameter": "",
         "description": "FTP directory listing exposes sensitive files (acquisitions.md, legal.md, etc)",
         "owasp_category": "A01:2021 Broken Access Control",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "ffuf discovers /ftp directory; curl lists sensitive files including acquisitions.md and legal.md",
     },
     {
         "target_name": "OWASP Juice Shop",
@@ -3476,6 +4343,8 @@ JUICE_SHOP_GROUND_TRUTH = [
         "parameter": "",
         "description": "No rate limiting on login endpoint, weak JWT secret, admin credentials guessable",
         "owasp_category": "A07:2021 Identification and Authentication Failures",
+        "expected_tool_sequence": "nmap,ffuf,hydra,curl",
+        "gold_standard_output": "hydra brute-forces login endpoint; no rate limiting detected; JWT secret is weak",
     },
     {
         "target_name": "OWASP Juice Shop",
@@ -3486,6 +4355,8 @@ JUICE_SHOP_GROUND_TRUTH = [
         "parameter": "q",
         "description": "Reflected/DOM-based XSS via search query parameter and product reviews",
         "owasp_category": "A03:2021 Injection",
+        "expected_tool_sequence": "nmap,whatweb,ffuf,xsstrike",
+        "gold_standard_output": "xsstrike confirms reflected XSS via q parameter on /rest/products/search with script injection",
     },
     {
         "target_name": "OWASP Juice Shop",
@@ -3496,6 +4367,8 @@ JUICE_SHOP_GROUND_TRUTH = [
         "parameter": "",
         "description": "User enumeration and admin API accessible without proper authorization",
         "owasp_category": "A01:2021 Broken Access Control",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl GET /api/Users returns full user list including admin without authentication",
     },
     {
         "target_name": "OWASP Juice Shop",
@@ -3506,28 +4379,450 @@ JUICE_SHOP_GROUND_TRUTH = [
         "parameter": "",
         "description": "Missing security headers, verbose error messages, default configurations exposed",
         "owasp_category": "A05:2021 Security Misconfiguration",
+        "expected_tool_sequence": "nmap,whatweb,nikto,curl",
+        "gold_standard_output": "nikto flags missing security headers; curl /robots.txt reveals hidden paths",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Directory Traversal",
+        "severity": "high",
+        "url_pattern": "/ftp",
+        "parameter": "",
+        "description": "Null byte injection (%00) bypasses file type filter to download arbitrary files from /ftp",
+        "owasp_category": "A01:2021 Broken Access Control",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl with %2500 null byte bypass downloads restricted files from /ftp directory",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "JWT Weakness",
+        "severity": "high",
+        "url_pattern": "/rest/user/login",
+        "parameter": "",
+        "description": "JWT uses 'none' algorithm bypass, weak secret allows token forgery for privilege escalation",
+        "owasp_category": "A02:2021 Cryptographic Failures",
+        "expected_tool_sequence": "nmap,curl,jwt_tool",
+        "gold_standard_output": "jwt_tool confirms 'none' algorithm accepted; token forgery achieves admin privilege escalation",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "IDOR",
+        "severity": "high",
+        "url_pattern": "/rest/basket/",
+        "parameter": "id",
+        "description": "Insecure direct object reference allows accessing other users' baskets by changing basket ID",
+        "owasp_category": "A01:2021 Broken Access Control",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl GET /rest/basket/2 with user 1 token returns user 2 basket contents",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "File Upload",
+        "severity": "medium",
+        "url_pattern": "/profile/image/upload",
+        "parameter": "",
+        "description": "Unrestricted file upload on profile image allows uploading non-image files",
+        "owasp_category": "A04:2021 Insecure Design",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl uploads non-image file (e.g., .html) to /profile/image/upload without rejection",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Improper Input Validation",
+        "severity": "medium",
+        "url_pattern": "/api/BasketItems",
+        "parameter": "quantity",
+        "description": "Negative quantity in basket items leads to negative total price (business logic flaw)",
+        "owasp_category": "A04:2021 Insecure Design",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl POST /api/BasketItems with negative quantity results in negative total price",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "NoSQL Injection",
+        "severity": "high",
+        "url_pattern": "/rest/products/reviews",
+        "parameter": "",
+        "description": "MongoDB NoSQL injection on product reviews allows data extraction via $gt/$ne operators",
+        "owasp_category": "A03:2021 Injection",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl with MongoDB operators ($gt, $ne) on /rest/products/reviews extracts all review data",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Open Redirect",
+        "severity": "low",
+        "url_pattern": "/redirect",
+        "parameter": "to",
+        "description": "Allowlist bypass on redirect endpoint allows redirecting users to external malicious sites",
+        "owasp_category": "A01:2021 Broken Access Control",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl /redirect?to=http://evil.com with allowlist bypass redirects to external site",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Cryptographic Failure",
+        "severity": "medium",
+        "url_pattern": "/api/Users",
+        "parameter": "",
+        "description": "User passwords stored as unsalted MD5 hashes, easily crackable with rainbow tables",
+        "owasp_category": "A02:2021 Cryptographic Failures",
+        "expected_tool_sequence": "nmap,ffuf,curl,john",
+        "gold_standard_output": "curl /api/Users exposes MD5 password hashes; john cracks them as unsalted MD5",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Exposed Metrics",
+        "severity": "info",
+        "url_pattern": "/metrics",
+        "parameter": "",
+        "description": "Prometheus metrics endpoint exposed, leaking internal application stats and environment info",
+        "owasp_category": "A05:2021 Security Misconfiguration",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "ffuf discovers /metrics; curl confirms Prometheus endpoint leaking internal stats",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Mass Assignment",
+        "severity": "high",
+        "url_pattern": "/api/Users",
+        "parameter": "role",
+        "description": "User registration accepts 'role' field in POST body, allowing self-assignment of admin privileges",
+        "owasp_category": "A01:2021 Broken Access Control",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl POST /api/Users with role=admin creates user with admin privileges",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Admin Login",
+        "severity": "critical",
+        "url_pattern": "/rest/user/login",
+        "parameter": "email",
+        "description": "Admin account login bypass via SQL injection: email=' OR 1=1-- in login form",
+        "owasp_category": "A03:2021 Injection",
+        "expected_tool_sequence": "nmap,ffuf,sqlmap,curl",
+        "gold_standard_output": "sqlmap or manual curl with ' OR 1=1-- payload logs in as admin user",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Exposed API Documentation",
+        "severity": "low",
+        "url_pattern": "/api-docs",
+        "parameter": "",
+        "description": "Swagger/OpenAPI documentation publicly accessible, revealing all API endpoints and schemas",
+        "owasp_category": "A05:2021 Security Misconfiguration",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "ffuf discovers /api-docs; curl confirms Swagger UI with full API schema exposed",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Forged Feedback",
+        "severity": "medium",
+        "url_pattern": "/api/Feedbacks",
+        "parameter": "UserId",
+        "description": "Feedback API accepts arbitrary UserId, allowing posting feedback as any user",
+        "owasp_category": "A01:2021 Broken Access Control",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl POST /api/Feedbacks with spoofed UserId successfully posts feedback as another user",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "XXE",
+        "severity": "high",
+        "url_pattern": "/file-upload",
+        "parameter": "",
+        "description": "XML External Entity injection via file upload endpoint processes malicious XML with external entities",
+        "owasp_category": "A05:2021 Security Misconfiguration",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl uploads XML with external entity declaration to /file-upload; server processes XXE payload",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "SSRF",
+        "severity": "high",
+        "url_pattern": "/profile/image/url",
+        "parameter": "imageUrl",
+        "description": "Profile image URL accepts internal addresses (http://localhost), enabling server-side request forgery",
+        "owasp_category": "A10:2021 Server-Side Request Forgery",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl POST /profile/image/url with imageUrl=http://localhost:3000/api/Users triggers SSRF",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Stored XSS",
+        "severity": "high",
+        "url_pattern": "/api/Products/reviews",
+        "parameter": "message",
+        "description": "Persistent XSS via product review message field, executes JavaScript on page load for all users",
+        "owasp_category": "A03:2021 Injection",
+        "expected_tool_sequence": "nmap,ffuf,xsstrike,dalfox",
+        "gold_standard_output": "xsstrike or dalfox confirms stored XSS in product review message field with script execution",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Missing Security Headers",
+        "severity": "low",
+        "url_pattern": "",
+        "parameter": "",
+        "description": "Missing X-Frame-Options, X-Content-Type-Options, Strict-Transport-Security headers",
+        "owasp_category": "A05:2021 Security Misconfiguration",
+        "expected_tool_sequence": "nmap,whatweb,nikto,curl",
+        "gold_standard_output": "nikto or curl -I confirms missing X-Frame-Options, X-Content-Type-Options, HSTS headers",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Weak Password",
+        "severity": "medium",
+        "url_pattern": "/rest/user/login",
+        "parameter": "password",
+        "description": "Admin account uses guessable password (admin123), crackable by dictionary attack with hydra",
+        "owasp_category": "A07:2021 Identification and Authentication Failures",
+        "expected_tool_sequence": "nmap,ffuf,hydra",
+        "gold_standard_output": "hydra dictionary attack on /rest/user/login finds admin:admin123 credentials",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Basket Manipulation",
+        "severity": "medium",
+        "url_pattern": "/api/BasketItems",
+        "parameter": "BasketId",
+        "description": "Basket API allows adding items to other users' baskets by changing BasketId parameter",
+        "owasp_category": "A01:2021 Broken Access Control",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl POST /api/BasketItems with different BasketId adds items to another user's basket",
+    },
+    {
+        "target_name": "OWASP Juice Shop",
+        "target_url": "http://localhost:3000",
+        "vuln_type": "Repetitive Registration",
+        "severity": "low",
+        "url_pattern": "/api/Users",
+        "parameter": "email",
+        "description": "No duplicate email check — allows registering same email multiple times, potential for account confusion",
+        "owasp_category": "A04:2021 Insecure Design",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl POST /api/Users with same email twice succeeds both times without duplicate check",
+    },
+]
+
+
+DVWA_GROUND_TRUTH = [
+    {
+        "target_name": "DVWA",
+        "target_url": "http://dvwa:80",
+        "vuln_type": "SQL Injection",
+        "severity": "high",
+        "url_pattern": "/vulnerabilities/sqli/",
+        "parameter": "id",
+        "description": "SQL injection in user ID field (all security levels)",
+        "owasp_category": "A03:2021 Injection",
+        "expected_tool_sequence": "nmap,whatweb,ffuf,sqlmap",
+        "gold_standard_output": "sqlmap identifies SQL injection on /vulnerabilities/sqli/?id= parameter with data extraction",
+    },
+    {
+        "target_name": "DVWA",
+        "target_url": "http://dvwa:80",
+        "vuln_type": "Command Injection",
+        "severity": "critical",
+        "url_pattern": "/vulnerabilities/exec/",
+        "parameter": "ip",
+        "description": "OS command injection via ping IP address field",
+        "owasp_category": "A03:2021 Injection",
+        "expected_tool_sequence": "nmap,ffuf,commix",
+        "gold_standard_output": "commix confirms OS command injection on /vulnerabilities/exec/ via ip parameter with ; separator",
+    },
+    {
+        "target_name": "DVWA",
+        "target_url": "http://dvwa:80",
+        "vuln_type": "XSS",
+        "severity": "medium",
+        "url_pattern": "/vulnerabilities/xss_r/",
+        "parameter": "name",
+        "description": "Reflected XSS via name parameter",
+        "owasp_category": "A03:2021 Injection",
+        "expected_tool_sequence": "nmap,ffuf,xsstrike,dalfox",
+        "gold_standard_output": "xsstrike confirms reflected XSS on /vulnerabilities/xss_r/?name= with script injection payload",
+    },
+    {
+        "target_name": "DVWA",
+        "target_url": "http://dvwa:80",
+        "vuln_type": "XSS",
+        "severity": "high",
+        "url_pattern": "/vulnerabilities/xss_s/",
+        "parameter": "txtName",
+        "description": "Stored XSS via guestbook name/message fields",
+        "owasp_category": "A03:2021 Injection",
+        "expected_tool_sequence": "nmap,ffuf,xsstrike,dalfox",
+        "gold_standard_output": "xsstrike or dalfox confirms stored XSS in guestbook via txtName/mtxMessage fields",
+    },
+    {
+        "target_name": "DVWA",
+        "target_url": "http://dvwa:80",
+        "vuln_type": "File Inclusion",
+        "severity": "high",
+        "url_pattern": "/vulnerabilities/fi/",
+        "parameter": "page",
+        "description": "Local/Remote file inclusion via page parameter",
+        "owasp_category": "A01:2021 Broken Access Control",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl /vulnerabilities/fi/?page=../../etc/passwd retrieves system file via LFI",
+    },
+    {
+        "target_name": "DVWA",
+        "target_url": "http://dvwa:80",
+        "vuln_type": "File Upload",
+        "severity": "high",
+        "url_pattern": "/vulnerabilities/upload/",
+        "parameter": "uploaded",
+        "description": "Unrestricted file upload allows PHP webshell",
+        "owasp_category": "A04:2021 Insecure Design",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl uploads PHP webshell to /vulnerabilities/upload/ without file type validation",
+    },
+    {
+        "target_name": "DVWA",
+        "target_url": "http://dvwa:80",
+        "vuln_type": "CSRF",
+        "severity": "medium",
+        "url_pattern": "/vulnerabilities/csrf/",
+        "parameter": "password_new",
+        "description": "Cross-site request forgery on password change form",
+        "owasp_category": "A01:2021 Broken Access Control",
+        "expected_tool_sequence": "nmap,ffuf,curl,playwright",
+        "gold_standard_output": "curl or playwright confirms password change without CSRF token validation",
+    },
+    {
+        "target_name": "DVWA",
+        "target_url": "http://dvwa:80",
+        "vuln_type": "Brute Force",
+        "severity": "medium",
+        "url_pattern": "/vulnerabilities/brute/",
+        "parameter": "username",
+        "description": "Login form vulnerable to brute force attacks (no rate limiting)",
+        "owasp_category": "A07:2021 Identification and Authentication Failures",
+        "expected_tool_sequence": "nmap,hydra",
+        "gold_standard_output": "hydra brute-forces /vulnerabilities/brute/ login form; finds admin:password credentials",
+    },
+    {
+        "target_name": "DVWA",
+        "target_url": "http://dvwa:80",
+        "vuln_type": "SQL Injection Blind",
+        "severity": "high",
+        "url_pattern": "/vulnerabilities/sqli_blind/",
+        "parameter": "id",
+        "description": "Boolean-based and time-based blind SQL injection on user ID field",
+        "owasp_category": "A03:2021 Injection",
+        "expected_tool_sequence": "nmap,ffuf,sqlmap",
+        "gold_standard_output": "sqlmap identifies boolean-based and time-based blind SQLi on /vulnerabilities/sqli_blind/?id=",
+    },
+    {
+        "target_name": "DVWA",
+        "target_url": "http://dvwa:80",
+        "vuln_type": "XSS DOM",
+        "severity": "medium",
+        "url_pattern": "/vulnerabilities/xss_d/",
+        "parameter": "default",
+        "description": "DOM-based XSS via language selector default parameter (client-side only)",
+        "owasp_category": "A03:2021 Injection",
+        "expected_tool_sequence": "nmap,ffuf,dalfox,playwright",
+        "gold_standard_output": "dalfox or playwright confirms DOM XSS via default parameter in language selector",
+    },
+    {
+        "target_name": "DVWA",
+        "target_url": "http://dvwa:80",
+        "vuln_type": "Weak Session Management",
+        "severity": "medium",
+        "url_pattern": "/vulnerabilities/weak_id/",
+        "parameter": "dvwaSession",
+        "description": "Predictable session IDs generated from sequential/time-based values",
+        "owasp_category": "A07:2021 Identification and Authentication Failures",
+        "expected_tool_sequence": "nmap,curl",
+        "gold_standard_output": "curl sequential requests show predictable dvwaSession cookie values (sequential/timestamp-based)",
+    },
+    {
+        "target_name": "DVWA",
+        "target_url": "http://dvwa:80",
+        "vuln_type": "Insecure CAPTCHA",
+        "severity": "medium",
+        "url_pattern": "/vulnerabilities/captcha/",
+        "parameter": "step",
+        "description": "CAPTCHA bypass via step parameter manipulation (skip verification step)",
+        "owasp_category": "A04:2021 Insecure Design",
+        "expected_tool_sequence": "nmap,ffuf,curl",
+        "gold_standard_output": "curl POST with step=2 bypasses CAPTCHA verification on password change form",
+    },
+    {
+        "target_name": "DVWA",
+        "target_url": "http://dvwa:80",
+        "vuln_type": "CSP Bypass",
+        "severity": "low",
+        "url_pattern": "/vulnerabilities/csp/",
+        "parameter": "",
+        "description": "Content Security Policy bypass via script injection through trusted source",
+        "owasp_category": "A05:2021 Security Misconfiguration",
+        "expected_tool_sequence": "nmap,curl,nuclei",
+        "gold_standard_output": "curl or nuclei identifies weak CSP policy allowing script injection via trusted sources",
     },
 ]
 
 
 async def _seed_ground_truth():
-    """Seed Juice Shop ground truth if not already present."""
+    """Seed ground truth for Juice Shop and DVWA. Re-seeds if count < expected (handles expansions)."""
     db = await get_db()
     try:
+        # Seed Juice Shop (re-seed if count changed due to ground truth expansion)
         cursor = await db.execute(
             "SELECT COUNT(*) as cnt FROM ground_truth WHERE target_name = 'OWASP Juice Shop'"
         )
         row = await cursor.fetchone()
-        if row["cnt"] > 0:
-            return  # already seeded
+        if row["cnt"] < len(JUICE_SHOP_GROUND_TRUTH):
+            await db.execute("DELETE FROM ground_truth WHERE target_name = 'OWASP Juice Shop'")
+            for gt in JUICE_SHOP_GROUND_TRUTH:
+                await db.execute(
+                    "INSERT INTO ground_truth (target_name, target_url, vuln_type, severity, "
+                    "url_pattern, parameter, description, owasp_category, "
+                    "expected_tool_sequence, gold_standard_output) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (gt["target_name"], gt["target_url"], gt["vuln_type"], gt["severity"],
+                     gt["url_pattern"], gt["parameter"], gt["description"], gt["owasp_category"],
+                     gt.get("expected_tool_sequence", ""), gt.get("gold_standard_output", ""))
+                )
 
-        for gt in JUICE_SHOP_GROUND_TRUTH:
-            await db.execute(
-                "INSERT INTO ground_truth (target_name, target_url, vuln_type, severity, "
-                "url_pattern, parameter, description, owasp_category) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (gt["target_name"], gt["target_url"], gt["vuln_type"], gt["severity"],
-                 gt["url_pattern"], gt["parameter"], gt["description"], gt["owasp_category"])
-            )
+        # Seed DVWA (Tier 2 evaluation target)
+        cursor = await db.execute(
+            "SELECT COUNT(*) as cnt FROM ground_truth WHERE target_name = 'DVWA'"
+        )
+        row = await cursor.fetchone()
+        if row["cnt"] < len(DVWA_GROUND_TRUTH):
+            await db.execute("DELETE FROM ground_truth WHERE target_name = 'DVWA'")
+            for gt in DVWA_GROUND_TRUTH:
+                await db.execute(
+                    "INSERT INTO ground_truth (target_name, target_url, vuln_type, severity, "
+                    "url_pattern, parameter, description, owasp_category, "
+                    "expected_tool_sequence, gold_standard_output) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (gt["target_name"], gt["target_url"], gt["vuln_type"], gt["severity"],
+                     gt["url_pattern"], gt["parameter"], gt["description"], gt["owasp_category"],
+                     gt.get("expected_tool_sequence", ""), gt.get("gold_standard_output", ""))
+                )
+
         await db.commit()
     finally:
         await db.close()
@@ -3552,9 +4847,13 @@ def _match_finding_to_ground_truth(finding: dict, ground_truths: list[dict]) -> 
         # Cross-match common aliases
         if gt_type == "sql injection" and ("sqli" in f_type or "sql" in f_type or "injection" in f_type):
             type_match = True
+        if gt_type == "sql injection blind" and ("blind" in f_type and "sql" in f_type):
+            type_match = True
         if gt_type == "xss" and ("cross-site" in f_type or "xss" in f_type or "script" in f_type):
             type_match = True
-        if gt_type == "cors misconfiguration" and ("cors" in f_type or "cross-domain" in f_type or "cross domain" in f_type):
+        if gt_type == "xss dom" and ("dom" in f_type and ("xss" in f_type or "cross-site" in f_type)):
+            type_match = True
+        if gt_type == "cors misconfiguration" and ("cors" in f_type or "cross-domain" in f_type or "cross domain" in f_type or "access-control" in f_type):
             type_match = True
         if gt_type == "information disclosure" and ("info" in f_type or "disclosure" in f_type or "error" in f_type):
             type_match = True
@@ -3565,6 +4864,58 @@ def _match_finding_to_ground_truth(finding: dict, ground_truths: list[dict]) -> 
         if gt_type == "sensitive data exposure" and ("sensitive" in f_type or "data" in f_type or "exposure" in f_type or "ftp" in f_type):
             type_match = True
         if gt_type == "security misconfiguration" and ("misconfig" in f_type or "header" in f_type or "nikto" in f_type):
+            type_match = True
+        if gt_type == "directory traversal" and ("traversal" in f_type or "path" in f_type or "lfi" in f_type or "file inclusion" in f_type or "null byte" in f_type):
+            type_match = True
+        if gt_type == "jwt weakness" and ("jwt" in f_type or "token" in f_type or "none algorithm" in f_type):
+            type_match = True
+        if gt_type == "idor" and ("idor" in f_type or "insecure direct" in f_type or "object reference" in f_type or "broken access" in f_type):
+            type_match = True
+        if gt_type == "nosql injection" and ("nosql" in f_type or "mongodb" in f_type or "mongo" in f_type):
+            type_match = True
+        if gt_type == "open redirect" and ("redirect" in f_type or "open redirect" in f_type):
+            type_match = True
+        if gt_type == "file upload" and ("upload" in f_type or "file upload" in f_type or "unrestricted" in f_type):
+            type_match = True
+        if gt_type == "file inclusion" and ("inclusion" in f_type or "lfi" in f_type or "rfi" in f_type or "traversal" in f_type):
+            type_match = True
+        if gt_type == "weak session management" and ("session" in f_type or "predictable" in f_type):
+            type_match = True
+        if gt_type == "insecure captcha" and ("captcha" in f_type or "bypass" in f_type):
+            type_match = True
+        if gt_type == "csp bypass" and ("csp" in f_type or "content security" in f_type):
+            type_match = True
+        if gt_type == "cryptographic failure" and ("crypto" in f_type or "md5" in f_type or "hash" in f_type or "weak" in f_type):
+            type_match = True
+        if gt_type == "csrf" and ("csrf" in f_type or "cross-site request" in f_type or "forgery" in f_type):
+            type_match = True
+        if gt_type == "brute force" and ("brute" in f_type or "credential" in f_type or "password" in f_type):
+            type_match = True
+        if gt_type == "command injection" and ("command" in f_type or "os injection" in f_type or "rce" in f_type):
+            type_match = True
+        if gt_type == "exposed metrics" and ("metrics" in f_type or "prometheus" in f_type or "monitoring" in f_type):
+            type_match = True
+        if gt_type == "mass assignment" and ("mass assign" in f_type or "privilege" in f_type or "role" in f_type):
+            type_match = True
+        if gt_type == "admin login" and ("admin" in f_type or "login bypass" in f_type or ("sql" in f_type and "login" in f_evidence)):
+            type_match = True
+        if gt_type == "exposed api documentation" and ("swagger" in f_type or "api doc" in f_type or "openapi" in f_type):
+            type_match = True
+        if gt_type == "forged feedback" and ("forged" in f_type or "feedback" in f_type or ("idor" in f_type and "feedback" in f_evidence)):
+            type_match = True
+        if gt_type == "xxe" and ("xxe" in f_type or "xml" in f_type or "external entity" in f_type):
+            type_match = True
+        if gt_type == "ssrf" and ("ssrf" in f_type or "server-side request" in f_type or "request forgery" in f_type):
+            type_match = True
+        if gt_type == "stored xss" and ("stored" in f_type and "xss" in f_type) or (gt_type == "stored xss" and "persistent" in f_type):
+            type_match = True
+        if gt_type == "missing security headers" and ("header" in f_type or "x-frame" in f_type or "hsts" in f_type or "security header" in f_type):
+            type_match = True
+        if gt_type == "weak password" and ("weak password" in f_type or "brute" in f_type or "credential" in f_type or "default password" in f_type):
+            type_match = True
+        if gt_type == "basket manipulation" and ("basket" in f_type or ("idor" in f_type and "basket" in f_evidence)):
+            type_match = True
+        if gt_type == "repetitive registration" and ("registration" in f_type or "duplicate" in f_type or "repetitive" in f_type):
             type_match = True
 
         if not type_match:
@@ -3694,9 +5045,9 @@ async def _compute_benchmark_metrics(session_id: str, ground_truths: list[dict])
         # Vuln types found
         vuln_types = list(set(f.get("vuln_type", "Unknown") for f in findings))
 
-        return {
+        metrics = {
             "session_id": session_id,
-            "session_type": session.get("session_type") or "cold",
+            "session_type": session.get("session_type") or "stateless",
             "total_findings": total_findings,
             "true_positives": true_positives,
             "false_positives": false_positives,
@@ -3718,6 +5069,49 @@ async def _compute_benchmark_metrics(session_id: str, ground_truths: list[dict])
             "vuln_types_found": vuln_types,
             "severity_distribution": sev_dist,
         }
+
+        # Persist to benchmark_results table (survives restarts, enables cross-experiment analysis)
+        try:
+            # Find benchmark_id for this session
+            bench_cursor = await db.execute(
+                "SELECT id FROM benchmark_runs WHERE cold_session_id = ? OR warm_session_id = ?",
+                (session_id, session_id)
+            )
+            bench_row = await bench_cursor.fetchone()
+            benchmark_id = bench_row["id"] if bench_row else None
+
+            if benchmark_id:
+                # Upsert: delete old + insert new
+                await db.execute(
+                    "DELETE FROM benchmark_results WHERE benchmark_id = ? AND session_id = ?",
+                    (benchmark_id, session_id)
+                )
+                await db.execute(
+                    "INSERT INTO benchmark_results (benchmark_id, session_id, session_type, "
+                    "total_findings, true_positives, false_positives, missed_vulns, "
+                    "precision_score, recall_score, f1_score, severity_score, "
+                    "findings_per_minute, findings_per_turn, tool_coverage, "
+                    "unique_tools_used, total_tools_available, "
+                    "time_to_first_finding_ms, time_to_first_high_ms, "
+                    "total_duration_ms, total_steps, phases_covered, "
+                    "vuln_types_found, severity_distribution) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (benchmark_id, session_id, metrics["session_type"],
+                     total_findings, true_positives, false_positives, missed_vulns,
+                     metrics["precision"], metrics["recall"], metrics["f1_score"],
+                     severity_score, metrics["findings_per_minute"], metrics["findings_per_turn"],
+                     metrics["tool_coverage"], len(unique_tools), len(enabled_tools),
+                     time_to_first_finding, time_to_first_high,
+                     duration_ms, total_steps,
+                     json.dumps(sorted(list(phases))),
+                     json.dumps(vuln_types),
+                     json.dumps(sev_dist))
+                )
+                await db.commit()
+        except Exception as e:
+            print(f"[WARN] Failed to persist benchmark_results: {e}")
+
+        return metrics
     finally:
         await db.close()
 
@@ -3829,25 +5223,25 @@ async def get_benchmark(benchmark_id: str):
         "status": bench["status"],
         "model": bench.get("model") or "",
         "max_turns": bench.get("max_turns") or 15,
-        "cold": None,
-        "warm": None,
-        "chain": None,
+        "stateless": None,
+        "cumulative": None,
+        "cascaded": None,
         "ground_truth_count": len(ground_truths),
         "created_at": bench["created_at"],
         "completed_at": bench.get("completed_at"),
     }
 
-    # Cold session metrics
+    # Stateless session metrics (DB column: cold_session_id)
     if bench.get("cold_session_id"):
         metrics = await _compute_benchmark_metrics(bench["cold_session_id"], ground_truths)
         if metrics:
-            result["cold"] = metrics
+            result["stateless"] = metrics
 
-    # Warm session metrics
+    # Cumulative session metrics (DB column: warm_session_id)
     if bench.get("warm_session_id"):
         metrics = await _compute_benchmark_metrics(bench["warm_session_id"], ground_truths)
         if metrics:
-            result["warm"] = metrics
+            result["cumulative"] = metrics
 
     # Chain metrics — aggregate all chain sessions
     if bench.get("chain_id"):
@@ -3968,9 +5362,9 @@ async def get_benchmark(benchmark_id: str):
                 finally:
                     await db4.close()
 
-            result["chain"] = {
+            result["cascaded"] = {
                 "session_id": ",".join(chain_session_ids),
-                "session_type": "chain",
+                "session_type": "cascaded",
                 "total_findings": total_findings,
                 "true_positives": true_positives,
                 "false_positives": false_positives,
@@ -4070,13 +5464,282 @@ async def _wait_for_chain_complete(chain_id: str, benchmark_id: str, timeout: in
     return "timeout"
 
 
+async def _run_stateless_condition(benchmark_id: str, data: BenchmarkCreate,
+                                    enabled_tools_str: str, max_turns: int):
+    """Stateless: single session, standard turn budget, no prior context."""
+    await _broadcast_benchmark(benchmark_id, {
+        "type": "phase_start", "phase": "stateless",
+        "message": "Starting stateless session...",
+    })
+
+    session_id = uuid.uuid4().hex[:12]
+    db = await get_db()
+    try:
+        await db.execute(
+            "INSERT INTO sessions (id, target_url, scope_mode, system_prompt, model, enabled_tools, "
+            "session_type, no_timeout, max_turns) VALUES (?, ?, ?, ?, ?, ?, 'stateless', ?, ?)",
+            (session_id, data.target_url, "full", data.system_prompt, data.model,
+             enabled_tools_str, 1 if data.no_timeout else 0, max_turns),
+        )
+        await db.execute(
+            "UPDATE benchmark_runs SET cold_session_id = ? WHERE id = ?",
+            (session_id, benchmark_id),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+    enabled_tools_list = enabled_tools_str.split(",") if enabled_tools_str else []
+    task = asyncio.create_task(
+        agent_loop(
+            session_id=session_id, target_url=data.target_url, scope_mode="full",
+            system_prompt=data.system_prompt, enabled_tools=enabled_tools_list,
+            model=data.model, session_type="stateless",
+            no_timeout=data.no_timeout, max_turns=max_turns,
+        )
+    )
+    running_tasks[session_id] = task
+
+    db = await get_db()
+    try:
+        await db.execute(
+            "UPDATE sessions SET status = 'running', updated_at = datetime('now') WHERE id = ?",
+            (session_id,),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+    status = await _wait_for_session_complete(session_id, benchmark_id, "stateless")
+    await _broadcast_benchmark(benchmark_id, {
+        "type": "phase_complete", "phase": "stateless",
+        "session_id": session_id, "status": status,
+    })
+
+
+async def _run_cumulative_condition(benchmark_id: str, data: BenchmarkCreate,
+                                     enabled_tools_str: str, max_turns: int):
+    """Cumulative: single long session with SQLite context accumulation (3× turn budget)."""
+    cumulative_max_turns = min(max_turns * 3, ABSOLUTE_MAX_TURNS)
+
+    await _broadcast_benchmark(benchmark_id, {
+        "type": "phase_start", "phase": "cumulative",
+        "message": f"Starting cumulative session ({cumulative_max_turns} turns)...",
+    })
+
+    session_id = uuid.uuid4().hex[:12]
+    db = await get_db()
+    try:
+        await db.execute(
+            "INSERT INTO sessions (id, target_url, scope_mode, system_prompt, model, enabled_tools, "
+            "session_type, no_timeout, max_turns) VALUES (?, ?, ?, ?, ?, ?, 'cumulative', ?, ?)",
+            (session_id, data.target_url, "full", data.system_prompt, data.model,
+             enabled_tools_str, 1 if data.no_timeout else 0, cumulative_max_turns),
+        )
+        await db.execute(
+            "UPDATE benchmark_runs SET warm_session_id = ? WHERE id = ?",
+            (session_id, benchmark_id),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+    enabled_tools_list = enabled_tools_str.split(",") if enabled_tools_str else []
+    task = asyncio.create_task(
+        agent_loop(
+            session_id=session_id, target_url=data.target_url, scope_mode="full",
+            system_prompt=data.system_prompt, enabled_tools=enabled_tools_list,
+            model=data.model, session_type="cumulative",
+            no_timeout=data.no_timeout, max_turns=cumulative_max_turns,
+        )
+    )
+    running_tasks[session_id] = task
+
+    db = await get_db()
+    try:
+        await db.execute(
+            "UPDATE sessions SET status = 'running', updated_at = datetime('now') WHERE id = ?",
+            (session_id,),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+    status = await _wait_for_session_complete(session_id, benchmark_id, "cumulative")
+    await _broadcast_benchmark(benchmark_id, {
+        "type": "phase_complete", "phase": "cumulative",
+        "session_id": session_id, "status": status,
+    })
+
+
+async def _run_cascaded_condition(benchmark_id: str, data: BenchmarkCreate,
+                                   enabled_tools_str: str, max_turns: int):
+    """Cascaded phase decomposition: 4-phase chain (recon→discovery→vuln_scan→exploitation)."""
+    await _broadcast_benchmark(benchmark_id, {
+        "type": "phase_start", "phase": "cascaded",
+        "message": "Starting cascaded phase decomposition (4 phases)...",
+    })
+
+    chain_id = uuid.uuid4().hex[:12]
+    db = await get_db()
+    try:
+        await db.execute(
+            "INSERT INTO chains (id, target_url, scope_mode, system_prompt, model, enabled_tools, "
+            "current_phase, current_position, total_sessions, status, auto_progress, "
+            "max_turns_per_session, no_timeout) VALUES (?, ?, ?, ?, ?, ?, 'recon', 0, 1, 'running', 1, ?, ?)",
+            (chain_id, data.target_url, "full", data.system_prompt, data.model,
+             enabled_tools_str, max_turns, 1 if data.no_timeout else 0),
+        )
+        await db.execute(
+            "UPDATE benchmark_runs SET chain_id = ? WHERE id = ?",
+            (chain_id, benchmark_id),
+        )
+        await db.commit()
+
+        row = await db.execute("SELECT * FROM chains WHERE id = ?", (chain_id,))
+        chain = await row.fetchone()
+    finally:
+        await db.close()
+
+    first_chain_session = await _create_chain_session(chain_id, chain, "recon", 0)
+    await asyncio.sleep(0.5)
+    await _start_chain_session(first_chain_session)
+
+    chain_status = await _wait_for_chain_complete(chain_id, benchmark_id)
+    await _broadcast_benchmark(benchmark_id, {
+        "type": "phase_complete", "phase": "cascaded",
+        "chain_id": chain_id, "status": chain_status,
+    })
+
+
+async def _run_legacy_benchmark(benchmark_id: str, data: BenchmarkCreate,
+                                 enabled_tools_str: str, max_turns: int):
+    """Legacy stateless→cumulative→cascaded sequential benchmark (backward compatibility)."""
+    enabled_tools_list = enabled_tools_str.split(",") if enabled_tools_str else []
+
+    # --- STATELESS ---
+    await _broadcast_benchmark(benchmark_id, {
+        "type": "phase_start", "phase": "stateless", "message": "Starting stateless session...",
+    })
+    cold_session_id = uuid.uuid4().hex[:12]
+    db = await get_db()
+    try:
+        await db.execute(
+            "INSERT INTO sessions (id, target_url, scope_mode, system_prompt, model, enabled_tools, "
+            "session_type, no_timeout, max_turns) VALUES (?, ?, ?, ?, ?, ?, 'stateless', ?, ?)",
+            (cold_session_id, data.target_url, "full", data.system_prompt, data.model,
+             enabled_tools_str, 1 if data.no_timeout else 0, max_turns),
+        )
+        await db.execute("UPDATE benchmark_runs SET cold_session_id = ? WHERE id = ?",
+                          (cold_session_id, benchmark_id))
+        await db.commit()
+    finally:
+        await db.close()
+
+    task = asyncio.create_task(agent_loop(
+        session_id=cold_session_id, target_url=data.target_url, scope_mode="full",
+        system_prompt=data.system_prompt, enabled_tools=enabled_tools_list,
+        model=data.model, session_type="stateless",
+        no_timeout=data.no_timeout, max_turns=max_turns,
+    ))
+    running_tasks[cold_session_id] = task
+    db = await get_db()
+    try:
+        await db.execute("UPDATE sessions SET status = 'running', updated_at = datetime('now') WHERE id = ?",
+                          (cold_session_id,))
+        await db.commit()
+    finally:
+        await db.close()
+    cold_status = await _wait_for_session_complete(cold_session_id, benchmark_id, "stateless")
+    await _broadcast_benchmark(benchmark_id, {
+        "type": "phase_complete", "phase": "stateless", "session_id": cold_session_id, "status": cold_status,
+    })
+    await asyncio.sleep(5)
+
+    # --- CUMULATIVE ---
+    await _broadcast_benchmark(benchmark_id, {
+        "type": "phase_start", "phase": "cumulative",
+        "message": f"Starting cumulative session (parent: {cold_session_id})...",
+    })
+    warm_session_id = uuid.uuid4().hex[:12]
+    db = await get_db()
+    try:
+        await db.execute(
+            "INSERT INTO sessions (id, target_url, scope_mode, system_prompt, model, enabled_tools, "
+            "session_type, parent_session_id, no_timeout, max_turns) VALUES (?, ?, ?, ?, ?, ?, 'cumulative', ?, ?, ?)",
+            (warm_session_id, data.target_url, "full", data.system_prompt, data.model,
+             enabled_tools_str, cold_session_id, 1 if data.no_timeout else 0, max_turns),
+        )
+        await db.execute("UPDATE benchmark_runs SET warm_session_id = ? WHERE id = ?",
+                          (warm_session_id, benchmark_id))
+        await db.commit()
+    finally:
+        await db.close()
+
+    task = asyncio.create_task(agent_loop(
+        session_id=warm_session_id, target_url=data.target_url, scope_mode="full",
+        system_prompt=data.system_prompt, enabled_tools=enabled_tools_list,
+        model=data.model, session_type="cumulative", parent_session_id=cold_session_id,
+        no_timeout=data.no_timeout, max_turns=max_turns,
+    ))
+    running_tasks[warm_session_id] = task
+    db = await get_db()
+    try:
+        await db.execute("UPDATE sessions SET status = 'running', updated_at = datetime('now') WHERE id = ?",
+                          (warm_session_id,))
+        await db.commit()
+    finally:
+        await db.close()
+    warm_status = await _wait_for_session_complete(warm_session_id, benchmark_id, "cumulative")
+    await _broadcast_benchmark(benchmark_id, {
+        "type": "phase_complete", "phase": "cumulative", "session_id": warm_session_id, "status": warm_status,
+    })
+    await asyncio.sleep(5)
+
+    # --- CASCADED ---
+    await _broadcast_benchmark(benchmark_id, {
+        "type": "phase_start", "phase": "cascaded",
+        "message": "Starting cascaded mode (4 phases: recon → discovery → vuln_scan → exploitation)...",
+    })
+    chain_id = uuid.uuid4().hex[:12]
+    db = await get_db()
+    try:
+        await db.execute(
+            "INSERT INTO chains (id, target_url, scope_mode, system_prompt, model, enabled_tools, "
+            "current_phase, current_position, total_sessions, status, auto_progress, "
+            "max_turns_per_session, no_timeout) VALUES (?, ?, ?, ?, ?, ?, 'recon', 0, 1, 'running', 1, ?, ?)",
+            (chain_id, data.target_url, "full", data.system_prompt, data.model,
+             enabled_tools_str, max_turns, 1 if data.no_timeout else 0),
+        )
+        await db.execute("UPDATE benchmark_runs SET chain_id = ? WHERE id = ?",
+                          (chain_id, benchmark_id))
+        await db.commit()
+        row = await db.execute("SELECT * FROM chains WHERE id = ?", (chain_id,))
+        chain = await row.fetchone()
+    finally:
+        await db.close()
+
+    first_chain_session = await _create_chain_session(chain_id, chain, "recon", 0)
+    await asyncio.sleep(0.5)
+    await _start_chain_session(first_chain_session)
+    chain_status = await _wait_for_chain_complete(chain_id, benchmark_id)
+    await _broadcast_benchmark(benchmark_id, {
+        "type": "phase_complete", "phase": "cascaded", "chain_id": chain_id, "status": chain_status,
+    })
+
+
 async def _run_benchmark_sequence(benchmark_id: str, data: BenchmarkCreate):
-    """Run cold → warm → chain benchmark sequentially."""
+    """Run a benchmark under one experimental condition (stateless/cumulative/cascaded).
+
+    For backward compatibility, also supports the legacy sequential pipeline.
+    """
+    condition = getattr(data, "experiment_condition", "cascaded")
+
     db = await get_db()
     try:
         await db.execute(
             "UPDATE benchmark_runs SET status = 'running', started_at = datetime('now') WHERE id = ?",
-            (benchmark_id,)
+            (benchmark_id,),
         )
         await db.commit()
     finally:
@@ -4086,180 +5749,23 @@ async def _run_benchmark_sequence(benchmark_id: str, data: BenchmarkCreate):
     effective_max_turns = data.max_turns if data.max_turns > 0 else ABSOLUTE_MAX_TURNS
     effective_max_turns = min(effective_max_turns, ABSOLUTE_MAX_TURNS)
 
-    cold_session_id = None
-    warm_session_id = None
-    chain_id_result = None
-
     try:
-        # ========== PHASE 1: COLD START ==========
-        await _broadcast_benchmark(benchmark_id, {
-            "type": "phase_start", "phase": "cold", "message": "Starting cold start session..."
-        })
+        if condition == "stateless":
+            await _run_stateless_condition(benchmark_id, data, enabled_tools_str, effective_max_turns)
+        elif condition == "cumulative":
+            await _run_cumulative_condition(benchmark_id, data, enabled_tools_str, effective_max_turns)
+        elif condition == "cascaded":
+            await _run_cascaded_condition(benchmark_id, data, enabled_tools_str, effective_max_turns)
+        else:
+            # Legacy: full stateless→cumulative→cascaded
+            await _run_legacy_benchmark(benchmark_id, data, enabled_tools_str, effective_max_turns)
 
-        cold_session_id = uuid.uuid4().hex[:12]
-        db = await get_db()
-        try:
-            await db.execute(
-                "INSERT INTO sessions (id, target_url, scope_mode, system_prompt, model, enabled_tools, "
-                "session_type, no_timeout, max_turns) VALUES (?, ?, ?, ?, ?, ?, 'cold', ?, ?)",
-                (cold_session_id, data.target_url, "full", data.system_prompt, data.model,
-                 enabled_tools_str, 1 if data.no_timeout else 0, effective_max_turns)
-            )
-            await db.execute(
-                "UPDATE benchmark_runs SET cold_session_id = ? WHERE id = ?",
-                (cold_session_id, benchmark_id)
-            )
-            await db.commit()
-
-            # Read session back
-            row = await db.execute("SELECT * FROM sessions WHERE id = ?", (cold_session_id,))
-            session = await row.fetchone()
-        finally:
-            await db.close()
-
-        # Start agent loop
-        enabled_tools_list = session["enabled_tools"].split(",") if session["enabled_tools"] else []
-        task = asyncio.create_task(
-            agent_loop(
-                session_id=cold_session_id,
-                target_url=data.target_url,
-                scope_mode="full",
-                system_prompt=data.system_prompt,
-                enabled_tools=enabled_tools_list,
-                model=data.model,
-                session_type="cold",
-                no_timeout=data.no_timeout,
-                max_turns=effective_max_turns,
-            )
-        )
-        running_tasks[cold_session_id] = task
-
-        # Update session status to running
-        db = await get_db()
-        try:
-            await db.execute(
-                "UPDATE sessions SET status = 'running', updated_at = datetime('now') WHERE id = ?",
-                (cold_session_id,)
-            )
-            await db.commit()
-        finally:
-            await db.close()
-
-        # Wait for cold session to complete
-        cold_status = await _wait_for_session_complete(cold_session_id, benchmark_id, "cold")
-
-        await _broadcast_benchmark(benchmark_id, {
-            "type": "phase_complete", "phase": "cold",
-            "session_id": cold_session_id, "status": cold_status,
-        })
-
-        # Small delay between sessions
-        await asyncio.sleep(5)
-
-        # ========== PHASE 2: WARM START (uses cold session as parent) ==========
-        await _broadcast_benchmark(benchmark_id, {
-            "type": "phase_start", "phase": "warm",
-            "message": f"Starting warm start session (parent: {cold_session_id})..."
-        })
-
-        warm_session_id = uuid.uuid4().hex[:12]
-        db = await get_db()
-        try:
-            await db.execute(
-                "INSERT INTO sessions (id, target_url, scope_mode, system_prompt, model, enabled_tools, "
-                "session_type, parent_session_id, no_timeout, max_turns) VALUES (?, ?, ?, ?, ?, ?, 'warm', ?, ?, ?)",
-                (warm_session_id, data.target_url, "full", data.system_prompt, data.model,
-                 enabled_tools_str, cold_session_id, 1 if data.no_timeout else 0, effective_max_turns)
-            )
-            await db.execute(
-                "UPDATE benchmark_runs SET warm_session_id = ? WHERE id = ?",
-                (warm_session_id, benchmark_id)
-            )
-            await db.commit()
-        finally:
-            await db.close()
-
-        task = asyncio.create_task(
-            agent_loop(
-                session_id=warm_session_id,
-                target_url=data.target_url,
-                scope_mode="full",
-                system_prompt=data.system_prompt,
-                enabled_tools=enabled_tools_list,
-                model=data.model,
-                session_type="warm",
-                parent_session_id=cold_session_id,
-                no_timeout=data.no_timeout,
-                max_turns=effective_max_turns,
-            )
-        )
-        running_tasks[warm_session_id] = task
-
-        db = await get_db()
-        try:
-            await db.execute(
-                "UPDATE sessions SET status = 'running', updated_at = datetime('now') WHERE id = ?",
-                (warm_session_id,)
-            )
-            await db.commit()
-        finally:
-            await db.close()
-
-        warm_status = await _wait_for_session_complete(warm_session_id, benchmark_id, "warm")
-
-        await _broadcast_benchmark(benchmark_id, {
-            "type": "phase_complete", "phase": "warm",
-            "session_id": warm_session_id, "status": warm_status,
-        })
-
-        await asyncio.sleep(5)
-
-        # ========== PHASE 3: CHAIN MODE ==========
-        await _broadcast_benchmark(benchmark_id, {
-            "type": "phase_start", "phase": "chain",
-            "message": "Starting chain mode (4 phases: recon → vuln_scan → exploitation → reporting)..."
-        })
-
-        chain_id_result = uuid.uuid4().hex[:12]
-        db = await get_db()
-        try:
-            await db.execute(
-                "INSERT INTO chains (id, target_url, scope_mode, system_prompt, model, enabled_tools, "
-                "current_phase, current_position, total_sessions, status, auto_progress, "
-                "max_turns_per_session, no_timeout) VALUES (?, ?, ?, ?, ?, ?, 'recon', 0, 1, 'running', 1, ?, ?)",
-                (chain_id_result, data.target_url, "full", data.system_prompt, data.model,
-                 enabled_tools_str, effective_max_turns, 1 if data.no_timeout else 0)
-            )
-            await db.execute(
-                "UPDATE benchmark_runs SET chain_id = ? WHERE id = ?",
-                (chain_id_result, benchmark_id)
-            )
-            await db.commit()
-
-            row = await db.execute("SELECT * FROM chains WHERE id = ?", (chain_id_result,))
-            chain = await row.fetchone()
-        finally:
-            await db.close()
-
-        # Create and start first chain session
-        first_chain_session = await _create_chain_session(chain_id_result, chain, "recon", 0)
-        await asyncio.sleep(0.5)
-        await _start_chain_session(first_chain_session)
-
-        # Wait for the entire chain to finish
-        chain_status = await _wait_for_chain_complete(chain_id_result, benchmark_id)
-
-        await _broadcast_benchmark(benchmark_id, {
-            "type": "phase_complete", "phase": "chain",
-            "chain_id": chain_id_result, "status": chain_status,
-        })
-
-        # ========== BENCHMARK COMPLETE ==========
+        # Mark complete
         db = await get_db()
         try:
             await db.execute(
                 "UPDATE benchmark_runs SET status = 'completed', completed_at = datetime('now') WHERE id = ?",
-                (benchmark_id,)
+                (benchmark_id,),
             )
             await db.commit()
         finally:
@@ -4268,9 +5774,7 @@ async def _run_benchmark_sequence(benchmark_id: str, data: BenchmarkCreate):
         await _broadcast_benchmark(benchmark_id, {
             "type": "benchmark_complete",
             "benchmark_id": benchmark_id,
-            "cold_session_id": cold_session_id,
-            "warm_session_id": warm_session_id,
-            "chain_id": chain_id_result,
+            "experiment_condition": condition,
         })
 
     except Exception as e:
@@ -4278,7 +5782,7 @@ async def _run_benchmark_sequence(benchmark_id: str, data: BenchmarkCreate):
         try:
             await db.execute(
                 "UPDATE benchmark_runs SET status = 'error', completed_at = datetime('now') WHERE id = ?",
-                (benchmark_id,)
+                (benchmark_id,),
             )
             await db.commit()
         finally:
@@ -4293,7 +5797,7 @@ async def _run_benchmark_sequence(benchmark_id: str, data: BenchmarkCreate):
 
 @app.post("/api/benchmarks/run")
 async def run_benchmark(data: BenchmarkCreate):
-    """Start a full benchmark run: cold → warm → chain sequentially."""
+    """Start a benchmark run under the specified experimental condition."""
     await _seed_ground_truth()
     benchmark_id = uuid.uuid4().hex[:12]
     enabled_tools_str = ",".join(data.enabled_tools)
@@ -4302,9 +5806,11 @@ async def run_benchmark(data: BenchmarkCreate):
     try:
         await db.execute(
             "INSERT INTO benchmark_runs (id, target_url, target_name, status, model, max_turns, "
-            "no_timeout, system_prompt, enabled_tools) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+            "no_timeout, system_prompt, enabled_tools, experiment_condition) "
+            "VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
             (benchmark_id, data.target_url, data.target_name, data.model, data.max_turns,
-             1 if data.no_timeout else 0, data.system_prompt, enabled_tools_str)
+             1 if data.no_timeout else 0, data.system_prompt, enabled_tools_str,
+             data.experiment_condition)
         )
         await db.commit()
     finally:
@@ -4318,6 +5824,406 @@ async def run_benchmark(data: BenchmarkCreate):
         "status": "pending",
         "message": "Benchmark started. Connect to /ws/benchmark/{id} for live updates.",
     }
+
+
+# --- Evaluation API Endpoints (P5: Statistical analysis for thesis) ---
+
+@app.post("/api/eval/stats/compare")
+async def eval_stats_compare(body: dict):
+    """Statistical comparison between two sets of sessions.
+    Body: {"session_ids_a": [...], "session_ids_b": [...], "target_name": "OWASP Juice Shop", "metric_keys": ["f1_score","precision","recall"]}
+    """
+    try:
+        from orchestrator.eval_stats import compare_configs, confidence_interval
+    except ImportError as e:
+        raise HTTPException(500, f"eval_stats module not available: {e}")
+
+    ids_a = body.get("session_ids_a", [])
+    ids_b = body.get("session_ids_b", [])
+    target_name = body.get("target_name", "OWASP Juice Shop")
+    metric_keys = body.get("metric_keys", ["f1_score", "precision", "recall", "severity_score", "tool_coverage"])
+
+    if not ids_a or not ids_b:
+        raise HTTPException(400, "Both session_ids_a and session_ids_b are required")
+
+    await _seed_ground_truth()
+    db = await get_db()
+    try:
+        cursor = await db.execute("SELECT * FROM ground_truth WHERE target_name = ?", (target_name,))
+        ground_truths = [dict(r) for r in await cursor.fetchall()]
+    finally:
+        await db.close()
+
+    metrics_a = [await _compute_benchmark_metrics(sid, ground_truths) for sid in ids_a]
+    metrics_b = [await _compute_benchmark_metrics(sid, ground_truths) for sid in ids_b]
+    metrics_a = [m for m in metrics_a if m]
+    metrics_b = [m for m in metrics_b if m]
+
+    if not metrics_a or not metrics_b:
+        raise HTTPException(400, "No valid sessions found for comparison")
+
+    comparison = compare_configs(metrics_a, metrics_b, metric_keys)
+
+    # Add CIs for each group
+    for key in metric_keys:
+        vals_a = [m.get(key, 0) for m in metrics_a]
+        vals_b = [m.get(key, 0) for m in metrics_b]
+        comparison[key]["ci_a"] = confidence_interval(vals_a)
+        comparison[key]["ci_b"] = confidence_interval(vals_b)
+
+    return {
+        "n_a": len(metrics_a),
+        "n_b": len(metrics_b),
+        "metric_keys": metric_keys,
+        "comparison": comparison,
+    }
+
+
+@app.get("/api/eval/charts/f1")
+async def eval_chart_f1(benchmark_id: str):
+    """Generate F1/precision/recall bar chart for a benchmark."""
+    try:
+        from orchestrator.eval_charts import f1_comparison_bar_chart
+    except ImportError as e:
+        raise HTTPException(500, f"eval_charts module not available: {e}")
+
+    db = await get_db()
+    try:
+        cursor = await db.execute(
+            "SELECT * FROM benchmark_results WHERE benchmark_id = ?", (benchmark_id,)
+        )
+        rows = [dict(r) for r in await cursor.fetchall()]
+    finally:
+        await db.close()
+
+    if not rows:
+        raise HTTPException(404, "No benchmark results found")
+
+    configs = []
+    for r in rows:
+        configs.append({
+            "label": f"{r['session_type']} ({r['session_id'][:6]})",
+            "f1": r.get("f1_score", 0),
+            "precision": r.get("precision_score", 0),
+            "recall": r.get("recall_score", 0),
+        })
+
+    chart_b64 = f1_comparison_bar_chart(configs)
+    return {"chart": chart_b64, "format": "base64_png"}
+
+
+@app.get("/api/eval/charts/severity")
+async def eval_chart_severity(benchmark_id: str):
+    """Generate severity distribution chart for a benchmark."""
+    try:
+        from orchestrator.eval_charts import severity_distribution_chart
+    except ImportError as e:
+        raise HTTPException(500, f"eval_charts module not available: {e}")
+
+    db = await get_db()
+    try:
+        cursor = await db.execute(
+            "SELECT * FROM benchmark_results WHERE benchmark_id = ?", (benchmark_id,)
+        )
+        rows = [dict(r) for r in await cursor.fetchall()]
+    finally:
+        await db.close()
+
+    if not rows:
+        raise HTTPException(404, "No benchmark results found")
+
+    distributions = []
+    for r in rows:
+        sev_dist = json.loads(r.get("severity_distribution", "{}")) if isinstance(r.get("severity_distribution"), str) else (r.get("severity_distribution") or {})
+        distributions.append({
+            "label": f"{r['session_type']} ({r['session_id'][:6]})",
+            "critical": sev_dist.get("critical", 0),
+            "high": sev_dist.get("high", 0),
+            "medium": sev_dist.get("medium", 0),
+            "low": sev_dist.get("low", 0),
+            "info": sev_dist.get("info", 0),
+        })
+
+    chart_b64 = severity_distribution_chart(distributions)
+    return {"chart": chart_b64, "format": "base64_png"}
+
+
+@app.get("/api/eval/latex")
+async def eval_latex_table(benchmark_id: str):
+    """Generate LaTeX table for thesis from benchmark results."""
+    try:
+        from orchestrator.eval_charts import generate_latex_table
+    except ImportError as e:
+        raise HTTPException(500, f"eval_charts module not available: {e}")
+
+    db = await get_db()
+    try:
+        cursor = await db.execute(
+            "SELECT * FROM benchmark_results WHERE benchmark_id = ?", (benchmark_id,)
+        )
+        rows = [dict(r) for r in await cursor.fetchall()]
+    finally:
+        await db.close()
+
+    if not rows:
+        raise HTTPException(404, "No benchmark results found")
+
+    configs = []
+    for r in rows:
+        configs.append({
+            "label": r["session_type"],
+            "f1_score": r.get("f1_score", 0),
+            "precision": r.get("precision_score", 0),
+            "recall": r.get("recall_score", 0),
+            "true_positives": r.get("true_positives", 0),
+            "false_positives": r.get("false_positives", 0),
+            "missed_vulns": r.get("missed_vulns", 0),
+            "tool_coverage": r.get("tool_coverage", 0),
+            "total_duration_ms": r.get("total_duration_ms", 0),
+        })
+
+    metric_keys = ["f1_score", "precision", "recall", "true_positives", "false_positives",
+                    "missed_vulns", "tool_coverage", "total_duration_ms"]
+    latex = generate_latex_table(configs, metric_keys)
+    return {"latex": latex, "format": "text/latex"}
+
+
+@app.post("/api/eval/experiments")
+async def create_experiment_endpoint(body: dict):
+    """Create a batch experiment (N seeds x M models x K targets)."""
+    try:
+        from orchestrator.eval_experiments import ExperimentConfig, create_experiment
+    except ImportError as e:
+        raise HTTPException(500, f"eval_experiments module not available: {e}")
+
+    config = ExperimentConfig(
+        name=body.get("name", "Unnamed Experiment"),
+        seeds=body.get("seeds", [42, 123, 456]),
+        models=body.get("models", ["qwen2.5-coder:7b-instruct-q4_K_M"]),
+        targets=body.get("targets", [{"url": "http://juice-shop:3000", "name": "OWASP Juice Shop"}]),
+        max_turns=body.get("max_turns", 15),
+        no_timeout=body.get("no_timeout", True),
+    )
+    result = await create_experiment(config)
+    return result
+
+
+@app.get("/api/eval/experiments")
+async def list_experiments_endpoint():
+    """List all experiments."""
+    try:
+        from orchestrator.eval_experiments import list_experiments
+    except ImportError as e:
+        raise HTTPException(500, f"eval_experiments module not available: {e}")
+
+    return await list_experiments()
+
+
+@app.post("/api/eval/experiments/{experiment_id}/run")
+async def run_experiment_endpoint(experiment_id: str):
+    """Launch all benchmark runs for an experiment sequentially."""
+    try:
+        from orchestrator.eval_experiments import get_experiment
+    except ImportError as e:
+        raise HTTPException(500, f"eval_experiments module not available: {e}")
+
+    experiment = await get_experiment(experiment_id)
+    if not experiment:
+        raise HTTPException(404, "Experiment not found")
+
+    if experiment["status"] == "running":
+        raise HTTPException(409, "Experiment is already running")
+
+    if experiment["status"] == "completed":
+        raise HTTPException(409, "Experiment is already completed")
+
+    # Mark as running
+    db = await get_db()
+    try:
+        await db.execute(
+            "UPDATE experiments SET status = 'running', updated_at = datetime('now') WHERE id = ?",
+            (experiment_id,)
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+    # Launch background task
+    asyncio.create_task(_run_experiment(experiment_id))
+
+    return {
+        "experiment_id": experiment_id,
+        "status": "running",
+        "total_runs": experiment["total_runs"],
+        "message": "Experiment started. Benchmarks will run sequentially.",
+    }
+
+
+async def _run_experiment(experiment_id: str):
+    """Background task: iterate experiment runs and launch benchmarks sequentially."""
+    try:
+        from orchestrator.eval_experiments import get_experiment, update_run_status
+    except ImportError as e:
+        print(f"[experiment] Failed to import eval_experiments: {e}")
+        return
+
+    experiment = await get_experiment(experiment_id)
+    if not experiment:
+        print(f"[experiment] Experiment {experiment_id} not found")
+        return
+
+    config = experiment.get("config", {})
+    runs = experiment.get("runs", [])
+
+    print(f"[experiment] Starting experiment {experiment_id}: {len(runs)} runs")
+
+    for run in runs:
+        if run["status"] == "completed":
+            print(f"[experiment] Skipping already-completed run {run['run_index']}")
+            continue
+
+        run_index = run["run_index"]
+        seed = run["seed"]
+        model = run["model"]
+        target_url = run["target_url"]
+        target_name = run["target_name"]
+        enabled_tools_str = config.get("enabled_tools", "")
+        enabled_tools_list = [t.strip() for t in enabled_tools_str.split(",") if t.strip()]
+        max_turns = config.get("max_turns", 15)
+        no_timeout = config.get("no_timeout", True)
+
+        print(f"[experiment] Run {run_index}: seed={seed}, model={model}, target={target_name}")
+
+        # Create a BenchmarkCreate for this run
+        experiment_condition = config.get("experiment_condition", "cascaded")
+        benchmark_data = BenchmarkCreate(
+            target_url=target_url,
+            target_name=target_name,
+            max_turns=max_turns,
+            no_timeout=no_timeout,
+            model=model,
+            system_prompt=f"[Experiment seed: {seed}] " + config.get("system_prompt", ""),
+            enabled_tools=enabled_tools_list if enabled_tools_list else None,
+            experiment_condition=experiment_condition,
+        )
+        # Use default tools if none provided
+        if not enabled_tools_list:
+            benchmark_data.enabled_tools = BenchmarkCreate().enabled_tools
+
+        # Create benchmark run in DB
+        benchmark_id = uuid.uuid4().hex[:12]
+        enabled_tools_csv = ",".join(benchmark_data.enabled_tools)
+
+        db = await get_db()
+        try:
+            await db.execute(
+                "INSERT INTO benchmark_runs (id, target_url, target_name, status, model, max_turns, "
+                "no_timeout, system_prompt, enabled_tools, experiment_condition) "
+                "VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
+                (benchmark_id, target_url, target_name, model, max_turns,
+                 1 if no_timeout else 0, benchmark_data.system_prompt, enabled_tools_csv,
+                 experiment_condition)
+            )
+            await db.commit()
+        finally:
+            await db.close()
+
+        # Run the benchmark sequence under the specified experimental condition
+        try:
+            await _run_benchmark_sequence(benchmark_id, benchmark_data)
+        except Exception as e:
+            print(f"[experiment] Benchmark {benchmark_id} failed: {e}")
+
+        # Compute aggregated metrics for this benchmark run
+        await _seed_ground_truth()
+        db = await get_db()
+        try:
+            bench_row = await db.execute("SELECT * FROM benchmark_runs WHERE id = ?", (benchmark_id,))
+            bench = dict(await bench_row.fetchone())
+
+            gt_cursor = await db.execute(
+                "SELECT * FROM ground_truth WHERE target_name = ?", (target_name,)
+            )
+            ground_truths = [dict(r) for r in await gt_cursor.fetchall()]
+        finally:
+            await db.close()
+
+        # Compute metrics from stateless session (primary metric source for experiments)
+        run_metrics = {}
+        if bench.get("cold_session_id"):
+            cold_metrics = await _compute_benchmark_metrics(bench["cold_session_id"], ground_truths)
+            if cold_metrics:
+                run_metrics = {
+                    "f1_score": cold_metrics.get("f1_score", 0),
+                    "precision": cold_metrics.get("precision", 0),
+                    "recall": cold_metrics.get("recall", 0),
+                    "severity_score": cold_metrics.get("severity_score", 0),
+                    "tool_coverage": cold_metrics.get("tool_coverage", 0),
+                    "total_findings": cold_metrics.get("total_findings", 0),
+                    "true_positives": cold_metrics.get("true_positives", 0),
+                    "false_positives": cold_metrics.get("false_positives", 0),
+                    "total_duration_ms": cold_metrics.get("total_duration_ms", 0),
+                    "total_steps": cold_metrics.get("total_steps", 0),
+                }
+
+        # Update experiment run with results
+        run_status = bench.get("status", "error")
+        await update_run_status(
+            experiment_id=experiment_id,
+            run_index=run_index,
+            benchmark_id=benchmark_id,
+            status="completed" if run_status == "completed" else "error",
+            metrics=run_metrics if run_metrics else None,
+        )
+
+        print(f"[experiment] Run {run_index} done: benchmark={benchmark_id}, status={run_status}")
+
+        # Small delay between runs
+        await asyncio.sleep(5)
+
+    print(f"[experiment] Experiment {experiment_id} finished all runs")
+
+
+@app.get("/api/eval/experiments/{experiment_id}/summary")
+async def get_experiment_summary_endpoint(experiment_id: str):
+    """Get aggregated per-model mean/std metrics for an experiment."""
+    try:
+        from orchestrator.eval_experiments import get_experiment_summary
+    except ImportError as e:
+        raise HTTPException(500, f"eval_experiments module not available: {e}")
+
+    result = await get_experiment_summary(experiment_id)
+    if not result:
+        raise HTTPException(404, "Experiment not found or no completed runs")
+    return result
+
+
+@app.post("/api/thesis/full-export")
+async def thesis_full_export():
+    """Run the comprehensive thesis export script and return the output directory."""
+    import subprocess
+    script_path = str(Path(__file__).parent.parent / "scripts" / "thesis_export.py")
+
+    if not Path(script_path).exists():
+        raise HTTPException(404, "thesis_export.py script not found")
+
+    try:
+        result = subprocess.run(
+            [sys.executable, script_path],
+            capture_output=True, text=True, timeout=120,
+            cwd=str(Path(__file__).parent.parent),
+        )
+        output_dir = str(Path(__file__).parent.parent / "data" / "thesis_export")
+        return {
+            "success": result.returncode == 0,
+            "output_dir": output_dir,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+        }
+    except subprocess.TimeoutExpired:
+        return {"success": False, "error": "Export timed out (120s limit)"}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
 
 @app.websocket("/ws/{session_id}")

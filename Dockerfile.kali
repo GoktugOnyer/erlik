@@ -6,7 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     nmap ffuf sqlmap nuclei nikto gobuster dirb wfuzz \
     whatweb wafw00f hydra commix arjun \
-    john hashcat \
+    john hashcat feroxbuster \
     curl wget python3 python3-pip python3-venv \
     netcat-openbsd dnsutils whois \
     testssl.sh \
@@ -31,6 +31,34 @@ RUN pip3 install --no-cache-dir --break-system-packages \
     sslyze \
     XSStrike \
     python-owasp-zap-v2.4
+
+# ===== paramspider (install from git — PyPI version requires Python <3.11) =====
+RUN pip3 install --no-cache-dir --break-system-packages \
+    git+https://github.com/devanshbatham/ParamSpider.git
+
+# ===== httpx (HTTP prober) — Go binary from ProjectDiscovery =====
+RUN ARCH=$(dpkg --print-architecture) && \
+    HTTPX_VERSION="1.6.8" && \
+    if [ "$ARCH" = "amd64" ]; then \
+        wget -q "https://github.com/projectdiscovery/httpx/releases/download/v${HTTPX_VERSION}/httpx_${HTTPX_VERSION}_linux_amd64.zip" -O /tmp/httpx.zip && \
+        unzip -o /tmp/httpx.zip -d /tmp/httpx && mv /tmp/httpx/httpx /usr/local/bin/httpx && \
+        chmod +x /usr/local/bin/httpx && rm -rf /tmp/httpx /tmp/httpx.zip; \
+    elif [ "$ARCH" = "arm64" ]; then \
+        wget -q "https://github.com/projectdiscovery/httpx/releases/download/v${HTTPX_VERSION}/httpx_${HTTPX_VERSION}_linux_arm64.zip" -O /tmp/httpx.zip && \
+        unzip -o /tmp/httpx.zip -d /tmp/httpx && mv /tmp/httpx/httpx /usr/local/bin/httpx && \
+        chmod +x /usr/local/bin/httpx && rm -rf /tmp/httpx /tmp/httpx.zip; \
+    fi
+
+# ===== gau (GetAllUrls — fetches known URLs from web archives) =====
+RUN ARCH=$(dpkg --print-architecture) && \
+    GAU_VERSION="2.2.3" && \
+    if [ "$ARCH" = "amd64" ]; then \
+        wget -q "https://github.com/lc/gau/releases/download/v${GAU_VERSION}/gau_${GAU_VERSION}_linux_amd64.tar.gz" -O /tmp/gau.tar.gz && \
+        tar -xzf /tmp/gau.tar.gz -C /usr/local/bin gau && chmod +x /usr/local/bin/gau && rm /tmp/gau.tar.gz; \
+    elif [ "$ARCH" = "arm64" ]; then \
+        wget -q "https://github.com/lc/gau/releases/download/v${GAU_VERSION}/gau_${GAU_VERSION}_linux_arm64.tar.gz" -O /tmp/gau.tar.gz && \
+        tar -xzf /tmp/gau.tar.gz -C /usr/local/bin gau && chmod +x /usr/local/bin/gau && rm /tmp/gau.tar.gz; \
+    fi
 
 # ===== Playwright =====
 RUN npm install -g playwright@latest 2>/dev/null || true
@@ -72,6 +100,58 @@ RUN ARCH=$(dpkg --print-architecture) && \
         tar -xzf /tmp/crlfuzz.tar.gz -C /usr/local/bin crlfuzz && \
         chmod +x /usr/local/bin/crlfuzz && \
         rm /tmp/crlfuzz.tar.gz; \
+    fi
+
+# ===== katana (web crawler) — Go binary from ProjectDiscovery =====
+RUN ARCH=$(dpkg --print-architecture) && \
+    KATANA_VERSION="1.1.0" && \
+    if [ "$ARCH" = "amd64" ]; then \
+        wget -q "https://github.com/projectdiscovery/katana/releases/download/v${KATANA_VERSION}/katana_${KATANA_VERSION}_linux_amd64.zip" -O /tmp/katana.zip && \
+        unzip -o /tmp/katana.zip -d /tmp/katana && mv /tmp/katana/katana /usr/local/bin/katana && \
+        chmod +x /usr/local/bin/katana && rm -rf /tmp/katana /tmp/katana.zip; \
+    elif [ "$ARCH" = "arm64" ]; then \
+        wget -q "https://github.com/projectdiscovery/katana/releases/download/v${KATANA_VERSION}/katana_${KATANA_VERSION}_linux_arm64.zip" -O /tmp/katana.zip && \
+        unzip -o /tmp/katana.zip -d /tmp/katana && mv /tmp/katana/katana /usr/local/bin/katana && \
+        chmod +x /usr/local/bin/katana && rm -rf /tmp/katana /tmp/katana.zip; \
+    fi
+
+# ===== subfinder (subdomain enumeration) — Go binary from ProjectDiscovery =====
+RUN ARCH=$(dpkg --print-architecture) && \
+    SUBFINDER_VERSION="2.6.7" && \
+    if [ "$ARCH" = "amd64" ]; then \
+        wget -q "https://github.com/projectdiscovery/subfinder/releases/download/v${SUBFINDER_VERSION}/subfinder_${SUBFINDER_VERSION}_linux_amd64.zip" -O /tmp/subfinder.zip && \
+        unzip -o /tmp/subfinder.zip -d /tmp/subfinder && mv /tmp/subfinder/subfinder /usr/local/bin/subfinder && \
+        chmod +x /usr/local/bin/subfinder && rm -rf /tmp/subfinder /tmp/subfinder.zip; \
+    elif [ "$ARCH" = "arm64" ]; then \
+        wget -q "https://github.com/projectdiscovery/subfinder/releases/download/v${SUBFINDER_VERSION}/subfinder_${SUBFINDER_VERSION}_linux_arm64.zip" -O /tmp/subfinder.zip && \
+        unzip -o /tmp/subfinder.zip -d /tmp/subfinder && mv /tmp/subfinder/subfinder /usr/local/bin/subfinder && \
+        chmod +x /usr/local/bin/subfinder && rm -rf /tmp/subfinder /tmp/subfinder.zip; \
+    fi
+
+# ===== amass (OWASP subdomain enumeration) — Go binary =====
+RUN ARCH=$(dpkg --print-architecture) && \
+    AMASS_VERSION="4.2.0" && \
+    if [ "$ARCH" = "amd64" ]; then \
+        wget -q "https://github.com/owasp-amass/amass/releases/download/v${AMASS_VERSION}/amass_Linux_amd64.zip" -O /tmp/amass.zip && \
+        unzip -o /tmp/amass.zip -d /tmp/amass && mv /tmp/amass/amass_Linux_amd64/amass /usr/local/bin/amass && \
+        chmod +x /usr/local/bin/amass && rm -rf /tmp/amass /tmp/amass.zip; \
+    elif [ "$ARCH" = "arm64" ]; then \
+        wget -q "https://github.com/owasp-amass/amass/releases/download/v${AMASS_VERSION}/amass_Linux_arm64.zip" -O /tmp/amass.zip && \
+        unzip -o /tmp/amass.zip -d /tmp/amass && mv /tmp/amass/amass_Linux_arm64/amass /usr/local/bin/amass && \
+        chmod +x /usr/local/bin/amass && rm -rf /tmp/amass /tmp/amass.zip; \
+    fi
+
+# ===== interactsh-client (OOB interaction server) — Go binary from ProjectDiscovery =====
+RUN ARCH=$(dpkg --print-architecture) && \
+    INTERACTSH_VERSION="1.2.2" && \
+    if [ "$ARCH" = "amd64" ]; then \
+        wget -q "https://github.com/projectdiscovery/interactsh/releases/download/v${INTERACTSH_VERSION}/interactsh-client_${INTERACTSH_VERSION}_linux_amd64.zip" -O /tmp/interactsh.zip && \
+        unzip -o /tmp/interactsh.zip -d /tmp/interactsh && mv /tmp/interactsh/interactsh-client /usr/local/bin/interactsh-client && \
+        chmod +x /usr/local/bin/interactsh-client && rm -rf /tmp/interactsh /tmp/interactsh.zip; \
+    elif [ "$ARCH" = "arm64" ]; then \
+        wget -q "https://github.com/projectdiscovery/interactsh/releases/download/v${INTERACTSH_VERSION}/interactsh-client_${INTERACTSH_VERSION}_linux_arm64.zip" -O /tmp/interactsh.zip && \
+        unzip -o /tmp/interactsh.zip -d /tmp/interactsh && mv /tmp/interactsh/interactsh-client /usr/local/bin/interactsh-client && \
+        chmod +x /usr/local/bin/interactsh-client && rm -rf /tmp/interactsh /tmp/interactsh.zip; \
     fi
 
 # ===== ZAP CLI helper script =====

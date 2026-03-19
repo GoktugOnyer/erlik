@@ -15,7 +15,7 @@ async def init_db():
                 target_url TEXT NOT NULL,
                 scope_mode TEXT NOT NULL DEFAULT 'full',
                 system_prompt TEXT NOT NULL DEFAULT '',
-                enabled_tools TEXT NOT NULL DEFAULT 'nmap,ffuf,sqlmap,nuclei,nikto,gobuster,dirb,wfuzz,whatweb,wafw00f,hydra,curl,netcat,whois,xsstrike,dalfox,commix,crlfuzz,arjun,john,hashcat,jwt_tool,sslyze,testssl,playwright,zap-cli',
+                enabled_tools TEXT NOT NULL DEFAULT 'nmap,ffuf,sqlmap,nuclei,nikto,gobuster,feroxbuster,dirb,wfuzz,whatweb,wafw00f,hydra,commix,arjun,curl,netcat,whois,xsstrike,dalfox,crlfuzz,john,hashcat,jwt_tool,sslyze,testssl,playwright,zap-cli,pw-crawl,httpx,paramspider,gau,katana,subfinder,amass,interactsh-client',
                 model TEXT NOT NULL DEFAULT 'qwen2.5-coder:7b-instruct-q4_K_M',
                 status TEXT NOT NULL DEFAULT 'created',
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -97,6 +97,8 @@ async def init_db():
                 parameter TEXT,
                 description TEXT,
                 owasp_category TEXT,
+                expected_tool_sequence TEXT,
+                gold_standard_output TEXT,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -113,6 +115,7 @@ async def init_db():
                 model TEXT NOT NULL DEFAULT 'qwen2.5-coder:7b-instruct-q4_K_M',
                 system_prompt TEXT NOT NULL DEFAULT '',
                 enabled_tools TEXT NOT NULL DEFAULT '',
+                experiment_condition TEXT NOT NULL DEFAULT 'cascaded',
                 started_at TEXT,
                 completed_at TEXT,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -152,13 +155,40 @@ async def init_db():
             CREATE INDEX IF NOT EXISTS idx_recon_session ON recon_context(session_id);
             CREATE INDEX IF NOT EXISTS idx_chains_status ON chains(status);
             CREATE INDEX IF NOT EXISTS idx_ground_truth_target ON ground_truth(target_name);
+            CREATE TABLE IF NOT EXISTS experiments (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                config_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                total_runs INTEGER NOT NULL DEFAULT 0,
+                completed_runs INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS experiment_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                experiment_id TEXT NOT NULL REFERENCES experiments(id),
+                run_index INTEGER NOT NULL DEFAULT 0,
+                seed INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                target_url TEXT NOT NULL,
+                target_name TEXT NOT NULL DEFAULT '',
+                benchmark_id TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                metrics_json TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
             CREATE INDEX IF NOT EXISTS idx_benchmark_results_bid ON benchmark_results(benchmark_id);
             CREATE INDEX IF NOT EXISTS idx_benchmark_runs_status ON benchmark_runs(status);
+            CREATE INDEX IF NOT EXISTS idx_experiments_status ON experiments(status);
+            CREATE INDEX IF NOT EXISTS idx_experiment_runs_eid ON experiment_runs(experiment_id);
         """)
 
         # Add new columns to sessions (safe migration for existing DBs)
         migrations = [
-            ("session_type", "TEXT DEFAULT 'cold'"),
+            ("session_type", "TEXT DEFAULT 'stateless'"),
             ("parent_session_id", "TEXT DEFAULT NULL"),
             ("vuln_category", "TEXT DEFAULT NULL"),
             ("total_duration_ms", "INTEGER DEFAULT NULL"),
@@ -169,10 +199,42 @@ async def init_db():
             ("chain_id", "TEXT DEFAULT NULL"),
             ("chain_position", "INTEGER DEFAULT NULL"),
             ("chain_phase", "TEXT DEFAULT NULL"),
+            ("training_insights", "TEXT DEFAULT NULL"),
         ]
         for col_name, col_def in migrations:
             try:
                 await db.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def}")
+            except Exception:
+                pass  # column already exists
+
+        # Migrations for experiment_runs table
+        experiment_runs_migrations = [
+            ("run_index", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for col_name, col_def in experiment_runs_migrations:
+            try:
+                await db.execute(f"ALTER TABLE experiment_runs ADD COLUMN {col_name} {col_def}")
+            except Exception:
+                pass  # column already exists
+
+        # Migrations for ground_truth table
+        ground_truth_migrations = [
+            ("expected_tool_sequence", "TEXT DEFAULT NULL"),
+            ("gold_standard_output", "TEXT DEFAULT NULL"),
+        ]
+        for col_name, col_def in ground_truth_migrations:
+            try:
+                await db.execute(f"ALTER TABLE ground_truth ADD COLUMN {col_name} {col_def}")
+            except Exception:
+                pass  # column already exists
+
+        # Migrations for benchmark_runs table
+        benchmark_runs_migrations = [
+            ("experiment_condition", "TEXT NOT NULL DEFAULT 'cascaded'"),
+        ]
+        for col_name, col_def in benchmark_runs_migrations:
+            try:
+                await db.execute(f"ALTER TABLE benchmark_runs ADD COLUMN {col_name} {col_def}")
             except Exception:
                 pass  # column already exists
 

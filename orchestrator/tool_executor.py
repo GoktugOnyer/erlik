@@ -1,4 +1,5 @@
 """Execute pentest tools inside the kali-tools Docker container."""
+from __future__ import annotations
 
 import asyncio
 import re
@@ -11,8 +12,9 @@ CONTAINER_NAME = "kali-tools"
 # Find docker binary - check common paths if not on PATH
 DOCKER_BIN = shutil.which("docker") or shutil.which("docker", path=r"C:\Program Files\Docker\Docker\resources\bin") or "docker"
 
-# Target hostname inside Docker network (juice-shop service name)
+# Target hostnames inside Docker network (service names)
 DOCKER_TARGET_HOST = "juice-shop"
+DOCKER_TARGET_HOST_DVWA = "dvwa"  # Tier 2 evaluation target (PHP/MySQL)
 
 # Tools that are safe to run and their max execution time (seconds)
 TOOL_TIMEOUTS = {
@@ -29,6 +31,7 @@ TOOL_TIMEOUTS = {
     # Fuzzing & Discovery
     "ffuf": 120,
     "gobuster": 120,
+    "feroxbuster": 180,
     "dirb": 120,
     "wfuzz": 120,
     # Injection & Exploitation
@@ -46,6 +49,15 @@ TOOL_TIMEOUTS = {
     "playwright": 180,
     "pw-crawl": 30,
     "zap-cli": 300,
+    # HTTP Probing & URL Mining
+    "httpx": 90,
+    "paramspider": 60,
+    "gau": 60,
+    # Crawling & Subdomain Enumeration
+    "katana": 120,
+    "subfinder": 90,
+    "amass": 180,
+    "interactsh-client": 120,
     # Utilities
     "curl": 30,
     "netcat": 30,
@@ -67,7 +79,14 @@ BLOCKED_PATTERNS = [
 
 def _sanitize_command(command: str) -> str:
     """Rewrite localhost references to docker network hostname and fix URLs."""
-    # Replace localhost/127.0.0.1 with the Docker service name
+    # DVWA (Tier 2): port 4280 on host → port 80 in container
+    # Must be checked BEFORE the generic localhost replacement below
+    command = re.sub(r'https?://localhost:4280', f'http://{DOCKER_TARGET_HOST_DVWA}', command)
+    command = re.sub(r'https?://127\.0\.0\.1:4280', f'http://{DOCKER_TARGET_HOST_DVWA}', command)
+    command = re.sub(r'localhost:4280', f'http://{DOCKER_TARGET_HOST_DVWA}', command)
+    command = re.sub(r'127\.0\.0\.1:4280', f'http://{DOCKER_TARGET_HOST_DVWA}', command)
+
+    # Juice Shop (Tier 1): port 3000
     command = re.sub(r'https?://localhost:3000', f'http://{DOCKER_TARGET_HOST}:3000', command)
     command = re.sub(r'https?://127\.0\.0\.1:3000', f'http://{DOCKER_TARGET_HOST}:3000', command)
     command = re.sub(r'localhost:3000', f'http://{DOCKER_TARGET_HOST}:3000', command)
@@ -78,7 +97,7 @@ def _sanitize_command(command: str) -> str:
     # Match tool_name ... juice-shop:3000 where there's no http:// before it
     TOOLS_NEEDING_SCHEME = ["gobuster", "ffuf", "nikto", "nuclei", "dalfox", "wfuzz",
                             "sqlmap", "xsstrike", "commix", "crlfuzz", "whatweb", "wafw00f",
-                            "arjun", "curl", "zap-cli"]
+                            "arjun", "curl", "zap-cli", "feroxbuster", "httpx", "katana"]
     tool_name = _extract_tool_name(command)
     if tool_name in TOOLS_NEEDING_SCHEME:
         # Add http:// before bare juice-shop:3000 (not already preceded by http://)
@@ -91,6 +110,12 @@ def _sanitize_command(command: str) -> str:
         command = re.sub(
             r'(?<!http://)(?<!https://)\b' + re.escape(DOCKER_TARGET_HOST) + r'(?!:)\b',
             f'http://{DOCKER_TARGET_HOST}:3000',
+            command,
+        )
+        # Add http:// before bare dvwa (DVWA uses port 80 internally, no port needed)
+        command = re.sub(
+            r'(?<!http://)(?<!https://)\b' + re.escape(DOCKER_TARGET_HOST_DVWA) + r'(?![\w:.])\b',
+            f'http://{DOCKER_TARGET_HOST_DVWA}',
             command,
         )
     return command
@@ -174,7 +199,7 @@ async def execute_tool(command: str, enabled_tools: list[str], no_timeout: bool 
 
     # Check if tool is enabled
     # Map some tool names (e.g. ncat -> netcat, nc -> netcat)
-    tool_aliases = {"nc": "netcat", "ncat": "netcat", "zap-cli": "zap-cli", "jwt_tool.py": "jwt_tool"}
+    tool_aliases = {"nc": "netcat", "ncat": "netcat", "zap-cli": "zap-cli", "jwt_tool.py": "jwt_tool", "interactsh-client": "interactsh-client"}
     check_name = tool_aliases.get(tool_name, tool_name)
     if check_name not in enabled_tools and tool_name not in enabled_tools:
         return {"success": False, "output": "", "tool": tool_name, "duration_ms": 0,
